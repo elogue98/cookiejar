@@ -195,7 +195,8 @@ describe('POST /api/import/ai', () => {
     ['Remote response unavailable (HTTP 403)', 'blocks automatic imports'],
     ['Remote response unavailable (HTTP 404)', 'could not be found'],
     ['Remote request timed out', 'took too long'],
-    ['Remote request failed', 'Could not open that link'],
+    ['Remote request failed', 'connection to that website dropped'],
+    ['Remote address is not available', 'Could not open that link'],
   ])('explains "%s"', async (reason, message) => {
     const { SafeFetchError } = await import('@/lib/safeFetch')
     mocks.safeFetchText.mockRejectedValue(new SafeFetchError(reason))

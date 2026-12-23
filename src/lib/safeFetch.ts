@@ -3,6 +3,8 @@ import { isIP } from 'node:net'
 
 const REQUEST_TIMEOUT_MS = 10_000
 const MAX_REDIRECTS = 3
+// Sites occasionally drop a connection that succeeds moments later.
+const CONNECTION_RETRY_DELAYS_MS = [250, 1_000]
 const MAX_REMOTE_URL_CHARS = 2_048
 const MAX_HTML_BYTES = 2 * 1024 * 1024
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024
@@ -13,8 +15,8 @@ const imageContentTypes = new Set(['image/jpeg', 'image/png', 'image/webp', 'ima
 const htmlContentTypes = new Set(['text/html', 'application/xhtml+xml'])
 
 export class SafeFetchError extends Error {
-  constructor(message: string) {
-    super(message)
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options)
     this.name = 'SafeFetchError'
   }
 }
@@ -198,12 +200,48 @@ async function cancelResponseBody(response: Response): Promise<void> {
   }
 }
 
+type SafeFetchOptions = { headers?: Record<string, string>; timeoutMs?: number; retry?: boolean }
+type SafeFetchResult = { url: string; contentType: string; charset: string | null; bytes: Uint8Array }
+
+/** Network error codes behind a failed fetch, for logs. Never includes the URL. */
+export function describeNetworkCause(error: unknown): string | undefined {
+  const codes: string[] = []
+  const collect = (value: unknown, depth = 0) => {
+    if (!(value instanceof Error) || depth > 4) return
+    const code = (value as NodeJS.ErrnoException).code
+    codes.push(typeof code === 'string' ? code : value.name)
+    if (value instanceof AggregateError) value.errors.forEach((inner) => collect(inner, depth + 1))
+    collect(value.cause, depth + 1)
+  }
+  collect(error instanceof Error ? error.cause : undefined)
+  return codes.length > 0 ? Array.from(new Set(codes)).join(', ') : undefined
+}
+
 async function fetchSafeBytes(
   rawUrl: string,
   allowedTypes: Set<string>,
   maxBytes: number,
-  options: { headers?: Record<string, string>; timeoutMs?: number } = {},
-): Promise<{ url: string; contentType: string; charset: string | null; bytes: Uint8Array }> {
+  options: SafeFetchOptions = {},
+): Promise<SafeFetchResult> {
+  const delays = options.retry === false ? [] : CONNECTION_RETRY_DELAYS_MS
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await fetchSafeBytesOnce(rawUrl, allowedTypes, maxBytes, options)
+    } catch (error) {
+      const connectionFailed = error instanceof SafeFetchError && error.message === 'Remote request failed'
+      if (!connectionFailed || attempt >= delays.length) throw error
+      console.warn('Remote connection failed, retrying', { cause: describeNetworkCause(error) })
+      await new Promise((resolve) => setTimeout(resolve, delays[attempt]))
+    }
+  }
+}
+
+async function fetchSafeBytesOnce(
+  rawUrl: string,
+  allowedTypes: Set<string>,
+  maxBytes: number,
+  options: SafeFetchOptions,
+): Promise<SafeFetchResult> {
   let currentUrl = (await validateRemoteUrl(rawUrl)).href
 
   for (let redirectCount = 0; redirectCount <= MAX_REDIRECTS; redirectCount += 1) {
@@ -246,7 +284,7 @@ async function fetchSafeBytes(
     } catch (error) {
       if (error instanceof SafeFetchError) throw error
       if (controller.signal.aborted) throw new SafeFetchError('Remote request timed out')
-      throw new SafeFetchError('Remote request failed')
+      throw new SafeFetchError('Remote request failed', { cause: error })
     } finally {
       clearTimeout(timeout)
     }
@@ -312,9 +350,20 @@ function decodeHtml(bytes: Uint8Array, headerCharset: string | null): string {
   }
 }
 
+/** Only public Waitrose recipe pages may be read through the Reader service. */
+function canUseReader(rawUrl: string): boolean {
+  if (!URL.canParse(rawUrl)) return false
+  const source = new URL(rawUrl)
+  return source.protocol === 'https:' && !source.port &&
+    !source.username && !source.password &&
+    (source.hostname === 'www.waitrose.com' || source.hostname === 'waitrose.com') &&
+    /^\/ecom\/recipe\/[a-z0-9-]+\/?$/.test(source.pathname)
+}
+
 export async function safeFetchText(rawUrl: string) {
+  const hasReaderFallback = canUseReader(rawUrl)
   try {
-    const result = await fetchSafeBytes(rawUrl, htmlContentTypes, MAX_HTML_BYTES)
+    const result = await fetchSafeBytes(rawUrl, htmlContentTypes, MAX_HTML_BYTES, { retry: !hasReaderFallback })
     return { ...result, text: decodeHtml(result.bytes, result.charset) }
   } catch (error) {
     // Waitrose can leave requests from Vercel unanswered. Reader retrieves the
@@ -324,15 +373,9 @@ export async function safeFetchText(rawUrl: string) {
       error.message === 'Remote request failed' ||
       error.message === 'Remote response unavailable (HTTP 403)'
     )
-    if (!unavailable) throw error
-    const source = new URL(rawUrl)
-    const canUseReader = source.protocol === 'https:' && !source.port &&
-      !source.username && !source.password &&
-      (source.hostname === 'www.waitrose.com' || source.hostname === 'waitrose.com') &&
-      /^\/ecom\/recipe\/[a-z0-9-]+\/?$/.test(source.pathname)
-    if (!canUseReader) throw error
+    if (!unavailable || !hasReaderFallback) throw error
 
-    const publicUrl = `https://www.waitrose.com${source.pathname}`
+    const publicUrl = `https://www.waitrose.com${new URL(rawUrl).pathname}`
     const result = await fetchSafeBytes(
       `https://r.jina.ai/${publicUrl}`,
       new Set([...htmlContentTypes, 'text/plain']),
