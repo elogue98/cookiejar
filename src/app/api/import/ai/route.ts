@@ -15,7 +15,7 @@ import {
 import { generateTagsForRecipe } from '@/lib/aiTagging'
 import { decodeHtmlEntities } from '@/lib/htmlEntities'
 import { parseIsoDurationMinutes } from '@/lib/recipeTime'
-import { SafeFetchError, safeFetchImage, safeFetchText } from '@/lib/safeFetch'
+import { describeNetworkCause, SafeFetchError, safeFetchImage, safeFetchText } from '@/lib/safeFetch'
 import { createSignedRecipeImageUrl } from '@/lib/imageUrls'
 import { toRecipeResponse } from '@/lib/recipeResponses'
 import { ApiError, apiErrorResponse } from '@/lib/apiErrors'
@@ -376,6 +376,7 @@ function splitLongStep(step: string): string[] {
 const USER_FACING_FETCH_ERRORS: Array<[RegExp, string]> = [
   [/HTTP (?:401|402|403|406|429|451)\b/, 'This website blocks automatic imports. Copy the recipe and use Paste Text in the Import Recipe window.'],
   [/HTTP (?:404|410)\b/, 'That page could not be found. Check the link and try again.'],
+  [/request failed/, 'The connection to that website dropped. Please try again in a moment, or use Paste Text in the Import Recipe window.'],
   [/timed out/, 'The website took too long to respond. Try again, or use Paste Text in the Import Recipe window.'],
   [/content type/, 'That link is not a web page. Use the link to the recipe page itself.'],
 ]
@@ -1812,6 +1813,7 @@ export async function POST(req: Request) {
       } catch (error) {
         console.warn('Recipe source fetch failed', {
           reason: error instanceof SafeFetchError ? error.message : 'Recipe extraction failed',
+          cause: describeNetworkCause(error),
         })
         return NextResponse.json(
           { success: false, error: describeFetchError(error), code: 'REMOTE_FETCH_FAILED' },

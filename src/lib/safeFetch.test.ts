@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { lookup } from 'node:dns/promises'
 
-import { safeFetchImage, safeFetchRedirect, safeFetchText, validateRemoteUrl } from './safeFetch'
+import { describeNetworkCause, safeFetchImage, safeFetchRedirect, safeFetchText, validateRemoteUrl } from './safeFetch'
 
 vi.mock('node:dns/promises', () => ({ lookup: vi.fn() }))
 
@@ -149,21 +149,48 @@ describe('safe remote fetch', () => {
   })
 
   it('does not proxy other sites or invalid Waitrose URLs', async () => {
-    const fetchMock = vi.fn().mockRejectedValue(new Error('Connection failed'))
+    const fetchMock = vi.fn<(url: string) => Promise<Response>>().mockRejectedValue(new Error('Connection failed'))
     vi.stubGlobal('fetch', fetchMock)
-    for (const url of [
+    await Promise.all([
       'https://example.com/recipe',
       'https://www.waitrose.com.example.com/ecom/recipe/cookies',
       'https://www.waitrose.com/account',
       'https://www.waitrose.com:8080/ecom/recipe/cookies',
       'https://www.waitrose.com/ecom/recipe/cookies/other',
-    ]) {
-      await expect(safeFetchText(url)).rejects.toThrow('Remote request failed')
-    }
-    expect(fetchMock).toHaveBeenCalledTimes(5)
+    ].map((url) => expect(safeFetchText(url)).rejects.toThrow('Remote request failed')))
+    // Each is tried three times, and never through Reader
+    expect(fetchMock).toHaveBeenCalledTimes(15)
+    expect(fetchMock.mock.calls.some(([url]) => url.includes('r.jina.ai'))).toBe(false)
     await expect(safeFetchText('https://user:secret@www.waitrose.com/ecom/recipe/cookies'))
       .rejects.toThrow('URL credentials are not allowed')
-    expect(fetchMock).toHaveBeenCalledTimes(5)
+    expect(fetchMock).toHaveBeenCalledTimes(15)
+  })
+
+  it('retries a dropped connection, including one lost while reading the page', async () => {
+    const dropped = new ReadableStream<Uint8Array>({ start: (controller) => controller.error(new Error('terminated')) })
+    const fetchMock = vi.fn()
+      .mockRejectedValueOnce(new TypeError('fetch failed', { cause: Object.assign(new Error('reset'), { code: 'ECONNRESET' }) }))
+      .mockResolvedValueOnce(new Response(dropped, { headers: { 'content-type': 'text/html' } }))
+      .mockResolvedValueOnce(new Response('<html>Recipe</html>', { headers: { 'content-type': 'text/html' } }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(safeFetchText('https://example.com/recipe')).resolves.toMatchObject({ text: '<html>Recipe</html>' })
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+  })
+
+  it('does not retry when the site answers with an error', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response('no', { status: 403 }))
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(safeFetchText('https://example.com/recipe')).rejects.toThrow('HTTP 403')
+    expect(fetchMock).toHaveBeenCalledOnce()
+  })
+
+  it('names the network errors behind a failed connection', () => {
+    const cause = new TypeError('fetch failed', {
+      cause: new AggregateError([Object.assign(new Error('slow'), { code: 'ETIMEDOUT' })]),
+    })
+    expect(describeNetworkCause(new Error('Remote request failed', { cause }))).toContain('ETIMEDOUT')
+    expect(describeNetworkCause(new Error('Remote request failed'))).toBeUndefined()
   })
 
   it('keeps the HTML size limit on Reader fallback responses', async () => {
