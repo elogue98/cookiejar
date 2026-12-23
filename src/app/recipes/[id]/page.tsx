@@ -1,5 +1,6 @@
 import { requireFamilyPage } from '@/lib/serverPageAuth'
 import { createServerClient } from '@/lib/supabase/server'
+import { decodeHtmlEntities } from '@/lib/htmlEntities'
 import { appendMetricMeasurement } from '@/lib/ingredientUnits'
 import Link from 'next/link'
 import { notFound } from 'next/navigation'
@@ -48,7 +49,7 @@ function getDomain(url: string): string {
 }
 
 function cleanIngredient(raw: string): string {
-  const stripped = raw
+  const stripped = decodeHtmlEntities(raw)
     .replace(/^\s*[-•*]\s*/, '')
     .replace(/\s+/g, ' ')
     .trim()

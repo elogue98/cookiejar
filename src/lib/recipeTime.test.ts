@@ -12,6 +12,14 @@ describe('parseIsoDurationMinutes', () => {
     expect(parseIsoDurationMinutes(' pt1h30m ')).toBe(90)
   })
 
+  it('parses durations that spell out days and seconds', () => {
+    expect(parseIsoDurationMinutes('P0DT0H20M')).toBe(20)
+    expect(parseIsoDurationMinutes('P0Y0M0DT1H5M0.000S')).toBe(65)
+    expect(parseIsoDurationMinutes('P1DT2H')).toBe(1560)
+    expect(parseIsoDurationMinutes('PT0S')).toBe(0)
+    expect(parseIsoDurationMinutes('PT')).toBeNull()
+  })
+
   it('returns null for non-ISO duration values', () => {
     expect(parseIsoDurationMinutes('10 minutes')).toBeNull()
   })

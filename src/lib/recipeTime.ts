@@ -16,16 +16,16 @@ function formatMinutes(totalMinutes: number): string {
 
 export function parseIsoDurationMinutes(value: string): number | null {
   const trimmed = value.trim()
-  const match = /^PT(?:(\d+)H)?(?:(\d+)M)?$/i.exec(trimmed)
+  // Some publishers write zero parts in full, e.g. "P0Y0M0DT0H20M0S"
+  const match =
+    /^P(?:0+Y)?(?:0+M)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)(?:\.\d+)?S)?)?$/i.exec(trimmed)
 
-  if (!match || (!match[1] && !match[2])) {
+  if (!match || match.slice(1).every((part) => part === undefined)) {
     return null
   }
 
-  const hours = match[1] ? Number.parseInt(match[1], 10) : 0
-  const minutes = match[2] ? Number.parseInt(match[2], 10) : 0
-
-  return hours * 60 + minutes
+  const [days, hours, minutes, seconds] = match.slice(1).map((part) => Number(part ?? 0))
+  return days * 24 * 60 + hours * 60 + minutes + Math.round(seconds / 60)
 }
 
 export function formatRecipeTime(value: string): string {

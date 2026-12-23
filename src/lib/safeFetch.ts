@@ -203,7 +203,7 @@ async function fetchSafeBytes(
   allowedTypes: Set<string>,
   maxBytes: number,
   options: { headers?: Record<string, string>; timeoutMs?: number } = {},
-): Promise<{ url: string; contentType: string; bytes: Uint8Array }> {
+): Promise<{ url: string; contentType: string; charset: string | null; bytes: Uint8Array }> {
   let currentUrl = (await validateRemoteUrl(rawUrl)).href
 
   for (let redirectCount = 0; redirectCount <= MAX_REDIRECTS; redirectCount += 1) {
@@ -234,13 +234,15 @@ async function fetchSafeBytes(
         await cancelResponseBody(response)
         throw new SafeFetchError(`Remote response unavailable (HTTP ${response.status})`)
       }
-      const contentType = (response.headers.get('content-type') || '').split(';', 1)[0].trim().toLowerCase()
+      const contentTypeHeader = response.headers.get('content-type') || ''
+      const contentType = contentTypeHeader.split(';', 1)[0].trim().toLowerCase()
+      const charset = /charset=["']?([\w-]+)/i.exec(contentTypeHeader)?.[1] ?? null
       if (!allowedTypes.has(contentType)) {
         await cancelResponseBody(response)
         throw new SafeFetchError('Unexpected content type')
       }
       const bytes = await readLimitedBody(response, maxBytes)
-      return { url: currentUrl, contentType, bytes }
+      return { url: currentUrl, contentType, charset, bytes }
     } catch (error) {
       if (error instanceof SafeFetchError) throw error
       if (controller.signal.aborted) throw new SafeFetchError('Remote request timed out')
@@ -294,10 +296,21 @@ export async function safeFetchRedirect(rawUrl: string): Promise<{ url: string }
   throw new SafeFetchError('Too many redirects')
 }
 
+/** Older sites are not UTF-8; decoding them as such corrupts characters like ½ and °. */
+function decodeHtml(bytes: Uint8Array, headerCharset: string | null): string {
+  const declared = headerCharset ??
+    /<meta[^>]+charset=["']?([\w-]+)/i.exec(new TextDecoder('latin1').decode(bytes.subarray(0, 2_048)))?.[1]
+  try {
+    return new TextDecoder(declared || 'utf-8').decode(bytes)
+  } catch {
+    return new TextDecoder().decode(bytes)
+  }
+}
+
 export async function safeFetchText(rawUrl: string) {
   try {
     const result = await fetchSafeBytes(rawUrl, htmlContentTypes, MAX_HTML_BYTES)
-    return { ...result, text: new TextDecoder().decode(result.bytes) }
+    return { ...result, text: decodeHtml(result.bytes, result.charset) }
   } catch (error) {
     // Waitrose can leave requests from Vercel unanswered. Reader retrieves the
     // public HTML from another network; never forward credentials or queries.

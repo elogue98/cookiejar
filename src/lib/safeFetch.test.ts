@@ -65,6 +65,17 @@ describe('safe remote fetch', () => {
     )
   })
 
+  it.each([
+    ['the content-type header', 'text/html; charset=ISO-8859-1', '<html>'],
+    ['a meta tag', 'text/html', '<html><meta charset="iso-8859-1">'],
+  ])('decodes the charset declared in %s', async (_source, contentType, prefix) => {
+    const bytes = Buffer.from(`${prefix}½ cup at 180°C`, 'latin1')
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(bytes, { headers: { 'content-type': contentType } })))
+
+    const { text } = await safeFetchText('https://example.com/recipe')
+    expect(text).toContain('½ cup at 180°C')
+  })
+
   it('fetches Waitrose recipe pages with a browser user-agent', async () => {
     const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
       const headers = init?.headers as Record<string, string>

@@ -33,11 +33,13 @@ type Measurement = {
   unit: UnitDefinition
   values: number[]
   ingredientText: string
+  // A second amount of the same ingredient, e.g. "1 cup plus 2 tablespoons"
+  extra: { unit: UnitDefinition; value: number } | null
 }
 
 type MatchedUnit = {
   definition: UnitDefinition
-  raw: string
+  length: number
 }
 
 type ConversionAnalysis = {
@@ -78,7 +80,8 @@ const METRIC_PAREN_PATTERN =
 const EXISTING_METRIC_PATTERN =
   /\b\d+(?:\.\d+)?\s*(?:g|grams?|grammes?|kg|kilograms?|ml|milliliters?|millilitres?|l|liters?|litres?)\b/i
 
-const OPTIONAL_ADJECTIVE = /^(?:heaping|packed|scant|level|rounded|generous|heaped)\s+/i
+const OPTIONAL_ADJECTIVE =
+  /^(?:(?:lightly|loosely|firmly|tightly|well)[\s-]+)?(?:heaping|packed|scant|level|rounded|generous|heaped)\s+/i
 
 const UNIT_DEFINITIONS: UnitDefinition[] = [
   {
@@ -93,7 +96,7 @@ const UNIT_DEFINITIONS: UnitDefinition[] = [
     kind: 'volume',
     metricUnit: 'ml',
     ratio: 15,
-    aliases: ['tablespoon', 'tablespoons', 'tbsp', 'tbsps'],
+    aliases: ['tablespoon', 'tablespoons', 'tbsp', 'tbsps', 'tbs'],
   },
   {
     id: 'fluid_ounce',
@@ -107,7 +110,7 @@ const UNIT_DEFINITIONS: UnitDefinition[] = [
     kind: 'volume',
     metricUnit: 'ml',
     ratio: 240,
-    aliases: ['cup', 'cups'],
+    aliases: ['cup', 'cups', 'c'],
   },
   {
     id: 'pint',
@@ -134,14 +137,14 @@ const UNIT_DEFINITIONS: UnitDefinition[] = [
     id: 'ounce',
     kind: 'mass',
     metricUnit: 'g',
-    ratio: 28,
+    ratio: 28.35,
     aliases: ['ounce', 'ounces', 'oz', 'ozs'],
   },
   {
     id: 'pound',
     kind: 'mass',
     metricUnit: 'g',
-    ratio: 454,
+    ratio: 453.6,
     aliases: ['pound', 'pounds', 'lb', 'lbs'],
   },
   {
@@ -167,121 +170,140 @@ const UNIT_ALIASES: UnitAlias[] = UNIT_DEFINITIONS.flatMap((definition) =>
 
 export const UNIT_ALIAS_TERMS = UNIT_ALIASES.map((entry) => entry.alias)
 
-type IngredientOverride = {
+type IngredientDensity = {
   pattern: RegExp
-  conversions: Partial<Record<UnitId, { metricUnit: 'ml' | 'g'; ratio: number }>>
+  // Grams in one US cup, or 'ml' for ingredients that are measured by volume
+  cup: number | 'ml'
 }
 
-const INGREDIENT_OVERRIDES: IngredientOverride[] = [
-  {
-    pattern:
-      /\b(arborio|basmati|jasmine|sushi|brown|white)?\s*rice\b|\b(quinoa|farro|barley|bulgur|risotto|freekeh|millet|oats|polenta)\b/i,
-    conversions: {
-      cup: { metricUnit: 'g', ratio: 200 },
-      tablespoon: { metricUnit: 'g', ratio: 13 },
-      teaspoon: { metricUnit: 'g', ratio: 4 },
-    },
-  },
-  {
-    pattern: /\bflour\b|\bmeal\b|\bcornstarch\b|\bbreadcrumbs?\b/i,
-    conversions: {
-      cup: { metricUnit: 'g', ratio: 125 },
-      tablespoon: { metricUnit: 'g', ratio: 8 },
-      teaspoon: { metricUnit: 'g', ratio: 3 },
-    },
-  },
-  {
-    pattern: /\bsugar\b|\bbrown sugar\b|\bpowdered sugar\b/i,
-    conversions: {
-      cup: { metricUnit: 'g', ratio: 200 },
-      tablespoon: { metricUnit: 'g', ratio: 13 },
-      teaspoon: { metricUnit: 'g', ratio: 4 },
-    },
-  },
-  {
-    pattern: /\bpowder\b|\bspice\b|\bseasoning\b|\bsalt\b|\bpepper\b/i,
-    conversions: {
-      tablespoon: { metricUnit: 'g', ratio: 15 },
-      teaspoon: { metricUnit: 'g', ratio: 5 },
-    },
-  },
-  {
-    pattern: /\bcheese\b|\bmozzarella\b|\bcheddar\b|\bparmesan\b|\bfeta\b/i,
-    conversions: {
-      cup: { metricUnit: 'g', ratio: 100 },
-    },
-  },
-  {
-    pattern: /\b(spinach|kale|arugula|greens?|lettuce|chard|collards?|mizuna|mesclun|spring mix)\b/i,
-    conversions: {
-      cup: { metricUnit: 'g', ratio: 30 },
-    },
-  },
-  {
-    pattern: /\bherbs?\b|\bparsley\b|\bcilantro\b|\bbasil\b|\bmint\b|\bdill\b|\bchives\b|\bthyme\b/i,
-    conversions: {
-      cup: { metricUnit: 'g', ratio: 25 },
-      tablespoon: { metricUnit: 'g', ratio: 4 },
-      teaspoon: { metricUnit: 'g', ratio: 1 },
-    },
-  },
-  {
-    pattern: /\bbaking (soda|powder)\b/i,
-    conversions: {
-      tablespoon: { metricUnit: 'g', ratio: 15 },
-      teaspoon: { metricUnit: 'g', ratio: 5 },
-    },
-  },
-  {
-    pattern: /\b(berries|strawberries|blueberries|raspberries|blackberries)\b/i,
-    conversions: {
-      cup: { metricUnit: 'g', ratio: 140 },
-    },
-  },
-  {
-    pattern: /\b(mushrooms?|zucchini|squash|carrots?|celery|cucumber|tomatoes?)\b/i,
-    conversions: {
-      cup: { metricUnit: 'g', ratio: 110 },
-    },
-  },
-  {
-    pattern: /\b(nuts?|almonds?|cashews?|pecans?|walnuts?|peanuts?)\b/i,
-    conversions: {
-      cup: { metricUnit: 'g', ratio: 125 },
-    },
-  },
-  {
-    pattern: /\b(beans?|lentils?)\b/i,
-    conversions: {
-      cup: { metricUnit: 'g', ratio: 170 },
-    },
-  },
+const density = (terms: string, cup: number | 'ml'): IngredientDensity => ({
+  pattern: new RegExp(`\\b(?:${terms})\\b`, 'gi'),
+  cup,
+})
+
+const ML_PER_CUP = 240
+
+// Weights follow the King Arthur Baking and USDA charts, rounded for home use.
+// The match nearest the end of the ingredient name wins ("almond milk" is milk,
+// "rice vinegar" is vinegar), then the longest match ("powdered sugar").
+const INGREDIENT_DENSITIES: IngredientDensity[] = [
+  // Liquids and pourable ingredients
+  density('water|milk|buttermilk|cream|half[- ]and[- ]half|half (?:&|n) half|juice|nectar|coffee|tea|espresso', 'ml'),
+  density('stock|broth|bouillon|sauce|passata|salsa|gravy|dressing|marinade|mayonnaise|mayo|ketchup|mustard|pesto', 'ml'),
+  density('oil|vinegar|wine|sherry|rum|vodka|tequila|bourbon|whiske?y|brandy|beer|stout|cider|soda|extract', 'ml'),
+  density('soup|cream of (?:coconut|tartar)', 'ml'),
+  density('honey|molasses|treacle|syrup|maple|agave|(?:sweetened )?condensed milk|egg whites?', 'ml'),
+
+  // Baking
+  density('flour', 125),
+  density('almond (?:flour|meal)|ground almonds', 96),
+  density('corn ?meal|polenta|grits|semolina', 160),
+  density('corn ?starch|corn ?flour|(?:tapioca|potato) (?:starch|flour)|meal', 125),
+  density('sugar', 200),
+  density('brown sugar|muscovado(?: sugar)?', 213),
+  density("(?:powdered|confectioner'?s'?|confectioners’|confectioner’s|icing) sugar", 115),
+  density('coconut sugar', 155),
+  density('cocoa(?: powder)?|cacao(?: powder)?', 85),
+  density('chocolate|chocolate (?:chips?|chunks?|morsels?)|chips|(?:peanut butter|butterscotch|white|cinnamon) chips', 170),
+  density('bread ?crumbs?|crumbs?', 110),
+  density('panko(?: bread ?crumbs?)?', 50),
+  density('fresh bread ?crumbs?', 50),
+  density('mini(?:ature)? marshmallows|marshmallows?', 45),
+  density('granola', 120),
+  density('cereal|rice krispies|corn ?flakes', 30),
+  density('nutella|(?:chocolate )?hazelnut spread', 300),
+
+  // Fats and dairy
+  density('butter|margarine|ghee', 226),
+  density('shortening|lard', 190),
+  density('(?:peanut|almond|cashew|nut|seed|sunflower|cookie) butter|tahini', 256),
+  density('pumpkin butter|apple butter', 'ml'),
+  density('yogh?o?urt|cr[eè]me fra[iî]che|quark|skyr', 'ml'),
+  density('cheese|cheddar|mozzarella|monterey jack|pepper jack|gruy[eè]re|gouda|fontina|provolone|swiss|colby|havarti|manchego', 113),
+  density('(?:cheddar|mozzarella|jack|gruy[eè]re|gouda|fontina|provolone|swiss|colby) cheese', 113),
+  density('(?:parmesan|parmigiano|parmigiano[- ]reggiano|reggiano|pecorino|pecorino romano|romano|asiago|grana padano)(?: cheese)?', 100),
+  density('(?:feta|cotija|queso fresco|blue|goat|gorgonzola|stilton)(?: cheese)?', 140),
+  density('cream cheese|mascarpone(?: cheese)?', 230),
+  density('(?:ricotta|cottage)(?: cheese)?', 245),
+
+  // Grains, pasta and pulses
+  density('rice|quinoa|farro|barley|freekeh|millet|risotto|arborio|basmati|jasmine|couscous', 200),
+  density('couscous|bulgur|bulgh?ur wheat', 175),
+  density('cooked [a-z -]*(?:rice|quinoa|farro|barley|couscous|bulgur|millet)', 180),
+  density('oats|oatmeal', 90),
+  density('steel[- ]cut oats', 175),
+  density('pasta|noodles?|macaroni|spaghetti|penne|rigatoni|fusilli|farfalle|rotini|ziti|shells', 100),
+  density('orzo', 170),
+  density('beans?|chick ?peas?|garbanzos?|garbanzo beans?', 170),
+  density('lentils?|split peas', 190),
+  density('green beans?|french beans?|string beans?', 110),
+  density('bean ?sprouts?', 100),
+
+  // Nuts, seeds and dried fruit
+  density('nuts?|walnuts?|pecans?|hazelnuts?|pistachios?|macadamias?', 120),
+  density('almonds?|cashews?|peanuts?|pine nuts?|seeds?|pepitas', 140),
+  density('(?:sliced|slivered|flaked) almonds', 95),
+  density('chia seeds?', 170),
+  density('raisins?|sultanas?|dates?|currants?|prunes?', 150),
+  density('dried (?:cranberries|cherries|apricots|figs)|craisins', 125),
+  density('coconut|coconut flakes', 85),
+
+  // Leaves and herbs
+  density('spinach|kale|arugula|rocket|greens?|lettuce|chard|collards?|mizuna|mesclun|spring mix|salad|watercress', 30),
+  density('cabbage|coleslaw(?: mix)?|slaw(?: mix)?|radicchio', 80),
+  density('herbs?|parsley|cilantro|coriander|basil|mint|dill|thyme|tarragon|sage|rosemary|oregano', 25),
+  density('chives', 48),
+  density('chopped (?:fresh )?(?:flat[- ]leaf |italian |mixed |fresh )?(?:herbs?|parsley|cilantro|coriander|basil|mint)', 45),
+
+  // Fruit
+  density('berries|strawberries|blackberries|mixed berries', 145),
+  density('blueberries|cherries|grapes', 150),
+  density('raspberries', 125),
+  density('cranberries', 100),
+  density('fruit|apples?|pears?|peach(?:es)?|plums?|bananas?|mangos?|mangoes|pineapple|melon|watermelon|rhubarb|avocados?', 150),
+  density('mashed (?:[a-z]+ )*bananas?|apple ?sauce|(?:pumpkin|squash|fruit|apple|sweet potato) pur[eé]e|canned pumpkin', 240),
+
+  // Vegetables
+  density('tomato(?:es)?', 180),
+  density('(?:cherry|grape|baby|plum) tomatoes', 150),
+  density('(?:crushed|canned|tinned|stewed) tomatoes|tomato pur[eé]e', 'ml'),
+  density('tomato paste', 260),
+  density('sun[- ]?dried tomato(?:es)?', 85),
+  density('mushrooms?', 75),
+  density('zucchinis?|courgettes?|carrots?|cucumbers?|vegetables?|veggies?|parsnips?|asparagus', 125),
+  density('water chestnuts?', 125),
+  density('mashed potato(?:es)?', 210),
+  density('celery|okra|cauliflower|cauliflower florets|fennel|cauliflower rice', 105),
+  density('broccoli|broccoli florets|leeks?|brussels sprouts?|kimchi', 90),
+  density('eggplants?|aubergines?', 82),
+  density('onions?|shallots?|bell peppers?|peppers|capsicums?', 150),
+  density('scallions?|green onions?|spring onions?', 100),
+  density('peas|corn|corn kernels|sweet ?corn|edamame', 150),
+  density('squash|pumpkin|potato(?:es)?|yams?|beets?|beetroots?|turnips?|swedes?|rutabagas?', 145),
+  density('olives?|capers|pickles?|artichokes?|artichoke hearts', 140),
+
+  // Protein
+  density('chicken|turkey|beef|pork|ham|lamb|bacon|sausages?|tempeh|seitan|shrimp|prawns?|crab|lobster|tuna|salmon', 140),
+  density('tofu', 250),
 ]
 
-const LIQUID_KEYWORDS = [
-  /\b(stock|broth|water|milk|cream|buttermilk|half-and-half|juice|sauce|syrup|nectar)\b/i,
-  /\b(oil|vinegar|wine|rum|vodka|tequila|bourbon|whiskey|beer)\b/i,
-  /\b(soy sauce|fish sauce|coconut milk|coconut water)\b/i,
-  /\b(honey|molasses|maple)\b/i,
-]
-
-const SOLID_KEYWORDS = [
-  /\b(pasta|noodles|macaroni|spaghetti|penne|rigatoni)\b/i,
-  /\b(potatoes?|yams?|beets?|parsnips?)\b/i,
-  /\b(chicken|beef|pork|tofu|tempeh|seitan)\b/i,
-  /\b(vegetables?|veggies?|greens?|salad)\b/i,
-  /\b(fruit|apple|pear|banana|mango|pineapple)\b/i,
-]
-
-const DEFAULT_SOLID_RATIOS: Partial<Record<UnitId, number>> = {
-  cup: 120,
-  tablespoon: 8,
-  teaspoon: 3,
-}
+const STICK_INGREDIENT = /\b(?:butter|margarine|shortening)\b/i
 
 const UNITS_WITHOUT_CONVERSION = new Set<UnitId>(['teaspoon', 'tablespoon'])
 
-const RANGE_SEPARATOR_PATTERN = /\s*(?:to|through|thru|or)\s*/gi
+const FRACTION_CHARS = Object.keys(FRACTION_MAP).join('')
+// Longest forms first, so "1 1/2", "1-1/2" and "1½" are not read as just "1".
+const NUMBER_PATTERN = [
+  `\\d+(?:\\s+(?:and|&)\\s+|\\s*)[${FRACTION_CHARS}]`,
+  '\\d+(?:\\s+(?:and|&)\\s+|\\s+|-)\\d+\\/\\d+',
+  '\\d+\\/\\d+',
+  '\\d*\\.\\d+',
+  '\\d+',
+  `[${FRACTION_CHARS}]`,
+].join('|')
+const RANGE_PATTERN = '\\s*(?:-|–|—|−|\\bto\\b|\\bthrough\\b|\\bthru\\b|\\bor\\b)\\s*'
+const QUANTITY_PATTERN = new RegExp(`^(${NUMBER_PATTERN})(?:${RANGE_PATTERN}(${NUMBER_PATTERN}))?`, 'i')
+const EXTRA_AMOUNT_PATTERN = new RegExp(`^[\\s,]*(?:(?:plus|and|&|\\+)\\s*)?(${NUMBER_PATTERN})`, 'i')
 
 /**
  * Append a metric conversion snippet using heuristics only (synchronous).
@@ -345,7 +367,7 @@ function analyzeLine(line: string): ConversionAnalysis | null {
     return null
   }
 
-  const conversion = determineConversion(trimmed, measurement)
+  const conversion = determineConversion(measurement)
   if (!conversion) {
     return null
   }
@@ -358,8 +380,12 @@ function formatLineWithConversion(
   measurement: Measurement,
   conversion: MetricConversion
 ): string {
+  const { extra } = measurement
+  const extraAmount = extra
+    ? extra.value * extraRatio(measurement.unit, extra.unit, conversion)
+    : 0
   const metricValues = measurement.values.map((value) =>
-    Math.round(value * conversion.ratio)
+    Math.round(value * conversion.ratio + extraAmount)
   )
 
   if (metricValues.length === 0 || metricValues.some((value) => Number.isNaN(value))) {
@@ -379,8 +405,20 @@ function formatLineWithConversion(
   return `${base} (${metricText})${trailingWhitespace}`
 }
 
+/** Express the second unit of a combined amount in the first unit's metric scale. */
+function extraRatio(
+  unit: UnitDefinition,
+  extraUnit: UnitDefinition,
+  conversion: MetricConversion
+): number {
+  if (unit.id === 'stick' && extraUnit.kind === 'volume') {
+    return (extraUnit.ratio / ML_PER_CUP) * 226
+  }
+  return conversion.ratio * (extraUnit.ratio / unit.ratio)
+}
+
 function parseMeasurement(text: string): Measurement | null {
-  let working = text.replace(APPROX_PREFIX, '').trim()
+  let working = text.replace(/⁄/g, '/').replace(APPROX_PREFIX, '').trim()
   working = working.replace(/(\d)\s*-?\s*ish\b/gi, '$1')
   if (!working) {
     return null
@@ -391,146 +429,92 @@ function parseMeasurement(text: string): Measurement | null {
     return null
   }
 
-  const values = parseQuantityRange(quantityMatch.quantity)
-  if (!values || values.length === 0) {
-    return null
-  }
-
-  const remainder = working.slice(quantityMatch.length).trimStart()
-  if (!remainder) {
-    return null
-  }
-
+  const remainder = working.slice(quantityMatch.length)
   const unitMatch = matchUnit(remainder)
   if (!unitMatch) {
     return null
   }
 
-  const ingredientText = remainder.slice(unitMatch.raw.length).trim()
+  let ingredientText = remainder.slice(unitMatch.length)
+  let extra: Measurement['extra'] = null
+
+  const extraQuantity = ingredientText.match(EXTRA_AMOUNT_PATTERN)
+  if (extraQuantity) {
+    const afterQuantity = ingredientText.slice(extraQuantity[0].length)
+    const extraUnit = matchUnit(afterQuantity)
+    const value = parseSingleQuantity(extraQuantity[1])
+    const isCompatible =
+      extraUnit !== null &&
+      (extraUnit.definition.kind === unitMatch.definition.kind ||
+        unitMatch.definition.id === 'stick') &&
+      extraUnit.definition.ratio < unitMatch.definition.ratio
+    if (extraUnit && isCompatible && value !== null) {
+      extra = { unit: extraUnit.definition, value }
+      ingredientText = afterQuantity.slice(extraUnit.length)
+    }
+  }
 
   return {
     unit: unitMatch.definition,
-    values,
-    ingredientText,
+    values: quantityMatch.values,
+    ingredientText: ingredientText.trim(),
+    extra,
   }
 }
 
-function matchQuantity(text: string):
-  | {
-      quantity: string
-      length: number
-    }
-  | null {
-  const quantityPattern = new RegExp(
-    `^(?<quantity>(?:\\d+(?:\\s+\\d+\\/\\d+)?|\\d*\\/\\d+|[${Object.keys(FRACTION_MAP).join(
-      ''
-    )}]|\\d+(?:\\.\\d+)?)(?:\\s*(?:-|–|—|to|through|thru|or)\\s*(?:\\d+(?:\\s+\\d+\\/\\d+)?|\\d*\\/\\d+|[${Object.keys(
-      FRACTION_MAP
-    ).join('')}]|\\d+(?:\\.\\d+)?))?)`,
-    'i'
-  )
-  const match = text.match(quantityPattern)
-  if (!match?.groups?.quantity) {
+function matchQuantity(text: string): { values: number[]; length: number } | null {
+  const match = text.match(QUANTITY_PATTERN)
+  if (!match) {
     return null
   }
 
-  const quantity = cleanupQuantityText(match.groups.quantity)
+  const start = parseSingleQuantity(match[1])
+  const end = match[2] ? parseSingleQuantity(match[2]) : null
+  if (start === null || (match[2] && end === null)) {
+    return null
+  }
 
   return {
-    quantity,
+    values: end === null ? [start] : [start, end],
     length: match[0].length,
   }
 }
 
-function cleanupQuantityText(text: string): string {
-  let normalized = text
-    .replace(/(\d)-(?=\d+\/\d+)/g, '$1 ') // handle 1-1/2 => 1 1/2
-    .replace(/–|—|−/g, '-') // normalize dashes
-  normalized = normalized.replace(/(\d)-ish\b/gi, '$1')
-  normalized = normalized.replace(/(\d)ish\b/gi, '$1')
-  return normalized.trim()
-}
-
-function parseQuantityRange(quantityText: string): number[] | null {
-  let working = replaceUnicodeFractions(quantityText)
-  working = working.replace(RANGE_SEPARATOR_PATTERN, '-')
-  working = working.replace(/-+/g, '-').trim()
-
-  if (!working) {
-    return null
-  }
-
-  const rangeParts = working.split('-')
-
-  if (rangeParts.length === 2) {
-    const start = parseSingleQuantity(rangeParts[0])
-    const end = parseSingleQuantity(rangeParts[1])
-    if (isNumber(start) && isNumber(end)) {
-      return [start, end]
-    }
-  }
-
-  const single = parseSingleQuantity(working)
-  return isNumber(single) ? [single] : null
-}
-
+/** Parse one number such as "2", "1.5", "3/4", "1 1/2", "1-1/2" or "1½". */
 function parseSingleQuantity(value: string): number | null {
-  const cleaned = value.replace(/\s+/g, ' ').trim()
-  if (!cleaned) {
-    return null
-  }
+  const parts = value
+    .replace(new RegExp(`[${FRACTION_CHARS}]`, 'g'), (char) => ` ${FRACTION_MAP[char]}`)
+    .replace(/and|&|-/gi, ' ')
+    .trim()
+    .split(/\s+/)
 
-  const parts = cleaned.split(' ')
   let total = 0
-
   for (const part of parts) {
-    if (!part) continue
-    if (/^\d+\/\d+$/.test(part)) {
-      const [num, den] = part.split('/')
-      const numerator = Number(num)
-      const denominator = Number(den)
-      if (!denominator) {
-        return null
-      }
-      total += numerator / denominator
-      continue
+    const [numerator, denominator = '1'] = part.split('/')
+    const amount = Number(numerator) / Number(denominator)
+    if (!Number.isFinite(amount)) {
+      return null
     }
-
-    if (/^\d+(\.\d+)?$/.test(part)) {
-      total += Number(part)
-      continue
-    }
-
-    return null
+    total += amount
   }
 
   return total
 }
 
-function replaceUnicodeFractions(text: string): string {
-  return text.replace(/(\d)?([¼½¾⅓⅔⅛⅜⅝⅞])/g, (_, whole, frac) => {
-    const replacement = FRACTION_MAP[frac] || frac
-    return whole ? `${whole} ${replacement}` : replacement
-  })
-}
-
 function matchUnit(text: string): MatchedUnit | null {
   let working = text.replace(/^[,.:()\s-]+/, '')
-  if (!working) {
-    return null
-  }
 
   while (OPTIONAL_ADJECTIVE.test(working)) {
     working = working.replace(OPTIONAL_ADJECTIVE, '')
   }
 
   for (const entry of UNIT_ALIASES) {
-    const regex = new RegExp(`^${escapeRegex(entry.alias)}\\b`, 'i')
-    const match = working.match(regex)
+    // Abbreviations may carry a full stop: "1 c. milk", "8 oz. pasta"
+    const match = working.match(new RegExp(`^${escapeRegex(entry.alias)}(?![\\w'’-])\\.?`, 'i'))
     if (match) {
       return {
         definition: entry.definition,
-        raw: match[0],
+        length: text.length - working.length + match[0].length,
       }
     }
   }
@@ -542,24 +526,37 @@ function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-function isNumber(value: unknown): value is number {
-  return typeof value === 'number' && Number.isFinite(value)
+/** The ingredient's name without preparation notes, alternatives or asides. */
+function ingredientName(text: string): string {
+  return text
+    .replace(/\([^)]*\)/g, ' ')
+    // "vegetable or chicken broth" is one liquid, not a vegetable
+    .replace(/[\w-]+\s+or\s+[\w-]+\s+(stock|broth|bouillon|juice|vinegar|wine|milk)\b/gi, '$1')
+    .split(/[,;(]|\s(?:or|in|with|for|from|such as|like|plus)\s/i)[0]
 }
 
-function determineConversion(
-  line: string,
-  measurement: Measurement
-): MetricConversion | null {
-  const { unit } = measurement
-  const normalized = line.toLowerCase()
+function findDensity(text: string): IngredientDensity | null {
+  let best: { entry: IngredientDensity; end: number; length: number } | null = null
 
-  for (const override of INGREDIENT_OVERRIDES) {
-    if (override.pattern.test(normalized)) {
-      const conversion = override.conversions[unit.id]
-      if (conversion) {
-        return { ...conversion, confidence: 'high', source: 'override' }
+  for (const entry of INGREDIENT_DENSITIES) {
+    for (const match of text.matchAll(entry.pattern)) {
+      const end = match.index + match[0].length
+      const length = match[0].length
+      if (!best || end > best.end || (end === best.end && length > best.length)) {
+        best = { entry, end, length }
       }
     }
+  }
+
+  return best?.entry ?? null
+}
+
+function determineConversion(measurement: Measurement): MetricConversion | null {
+  const { unit, ingredientText } = measurement
+
+  // "1 stick butter" is a US weight; "1 stick celery" or "1 stick cinnamon" is not.
+  if (unit.id === 'stick' && !STICK_INGREDIENT.test(ingredientText)) {
+    return null
   }
 
   if (unit.kind === 'mass') {
@@ -571,44 +568,23 @@ function determineConversion(
     }
   }
 
-  if (isLiquid(normalized)) {
+  const match = findDensity(ingredientName(ingredientText)) ?? findDensity(ingredientText)
+  if (match && match.cup !== 'ml' && unit.id !== 'fluid_ounce') {
     return {
-      metricUnit: unit.metricUnit,
-      ratio: unit.ratio,
+      metricUnit: 'g',
+      ratio: match.cup * (unit.ratio / ML_PER_CUP),
       confidence: 'high',
-      source: 'heuristic',
+      source: 'override',
     }
   }
 
-  if (isSolid(normalized)) {
-    const ratio = DEFAULT_SOLID_RATIOS[unit.id]
-    if (ratio) {
-      return {
-        metricUnit: 'g',
-        ratio,
-        confidence: 'medium',
-        source: 'heuristic',
-      }
-    }
-  }
-
+  // Volume is always a correct conversion, even for an unfamiliar ingredient.
   return {
     metricUnit: unit.metricUnit,
     ratio: unit.ratio,
-    confidence: 'low',
-    source: 'default',
+    confidence: match ? 'high' : 'low',
+    source: match ? 'heuristic' : 'default',
   }
-}
-
-function isLiquid(text: string): boolean {
-  return LIQUID_KEYWORDS.some((pattern) => pattern.test(text))
-}
-
-function isSolid(text: string): boolean {
-  return (
-    INGREDIENT_OVERRIDES.some((override) => override.pattern.test(text)) ||
-    SOLID_KEYWORDS.some((pattern) => pattern.test(text))
-  )
 }
 
 function hasExistingMetric(line: string): boolean {
