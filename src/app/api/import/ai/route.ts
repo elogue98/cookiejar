@@ -200,9 +200,21 @@ const parseJsonLd = (raw: string | null): unknown => {
   try {
     return JSON.parse(json)
   } catch {
-    return JSON.parse(json.replace(/[\u0000-\u001f]+/g, ' '))
+    const repaired = json.replace(/"[^"\\]*(?:\\[\s\S][^"\\]*)*"/g, (text) =>
+      text.replace(/\r?\n/g, '\\n').replace(/[\u0000-\u001f]+/g, ' '))
+    return JSON.parse(repaired)
   }
 }
+
+/** Ingredients may be strings, objects, or one string with a line per ingredient. */
+const listJsonLdIngredients = (value: unknown): string[] =>
+  ensureArray(value)
+    .flatMap((item) => {
+      const text = isObject(item) ? item.text || item.name : item
+      return typeof text === 'string' ? text.split(/[\r\n]+/) : []
+    })
+    .map((line) => normalizeText(decodeHtmlEntities(line)))
+    .filter(Boolean)
 
 const findRecipeNode = (data: unknown): JsonLdRecipe | null => {
   if (Array.isArray(data)) {
@@ -362,16 +374,16 @@ function splitLongStep(step: string): string[] {
 }
 
 const USER_FACING_FETCH_ERRORS: Array<[RegExp, string]> = [
-  [/HTTP (?:401|402|403|406|429|451)\b/, 'This website blocks automatic imports. Copy the recipe from the page and use Paste Text instead.'],
+  [/HTTP (?:401|402|403|406|429|451)\b/, 'This website blocks automatic imports. Copy the recipe and use Paste Text in the Import Recipe window.'],
   [/HTTP (?:404|410)\b/, 'That page could not be found. Check the link and try again.'],
-  [/timed out/, 'The website took too long to respond. Try again, or use Paste Text instead.'],
+  [/timed out/, 'The website took too long to respond. Try again, or use Paste Text in the Import Recipe window.'],
   [/content type/, 'That link is not a web page. Use the link to the recipe page itself.'],
 ]
 
 function describeFetchError(error: unknown): string {
   const reason = error instanceof SafeFetchError ? error.message : ''
   return USER_FACING_FETCH_ERRORS.find(([pattern]) => pattern.test(reason))?.[1] ??
-    'Could not open that link. Check it and try again, or use Paste Text instead.'
+    'Could not open that link. Check it and try again, or use Paste Text in the Import Recipe window.'
 }
 
 class NoRecipeFoundError extends Error {}
@@ -690,9 +702,11 @@ function extractInstructionStepsFromJsonLd(entries: unknown): StructuredInstruct
       }
     }
 
-    // Line breaks inside one of several HowToSteps are soft wraps, not new steps.
-    return (isSingleStep ? [trimmed] : trimmed.split(/\r?\n+/))
-      .map((line) => stripStepNumber(normalizeText(decodeHtmlEntities(line.replace(/<[^>]+>/g, ' ')))))
+    // Line breaks inside one of several HowToSteps are soft wraps, not new steps,
+    // unless the next line carries its own step number.
+    return trimmed
+      .split(isSingleStep ? /[\r\n]+(?=\s*(?:step\s*)?\d{1,2}[.)]\s)/i : /[\r\n]+/)
+      .map((line) => stripStepNumber(normalizeText(decodeHtmlEntities(line.replace(/<[^<>]+>/g, ' ')))))
       .filter(Boolean)
   }
 
@@ -761,14 +775,7 @@ function extractJsonLdStructuredData(html: string): WprmStructuredData | null {
       const recipe = findRecipeNode(jsonData)
       if (!recipe) return undefined
 
-      const ingredientItems = ensureArray(recipe.recipeIngredient)
-        .map((item) => {
-          if (typeof item === 'string') return normalizeText(decodeHtmlEntities(item))
-          if (isObject(item) && typeof item.text === 'string') return normalizeText(decodeHtmlEntities(item.text))
-          if (isObject(item) && typeof item.name === 'string') return normalizeText(decodeHtmlEntities(item.name))
-          return ''
-        })
-        .filter(Boolean)
+      const ingredientItems = listJsonLdIngredients(recipe.recipeIngredient)
 
       const instructionSections = extractInstructionStepsFromJsonLd(recipe.recipeInstructions)
       const ingredientSections =
@@ -1019,7 +1026,10 @@ function extractTextFromHTML(html: string): string {
   }
 
   const $ = cheerio.load(html)
-  $(COMMENT_SELECTOR).not('html, body, main, article').remove()
+  $(COMMENT_SELECTOR)
+    .not('html, body, main, article')
+    .filter((_, el) => $(el).find('h1, [itemprop="recipeIngredient"], .wprm-recipe, .tasty-recipes').length === 0)
+    .remove()
 
   // First, extract JSON-LD Recipe schema metadata if present
   const scripts = $('script[type="application/ld+json"]')
@@ -1048,7 +1058,8 @@ function extractTextFromHTML(html: string): string {
 
   // If the page has a compact inline recipe block (like Guardian articles),
   // extract that first to reduce hallucinations.
-  const inlineRecipe = recipeMetadata ? null : detectInlineRecipe($)
+  const schemaIngredients = (recipeMetadata as JsonLdRecipe | null)?.recipeIngredient
+  const inlineRecipe = listJsonLdIngredients(schemaIngredients).length > 0 ? null : detectInlineRecipe($)
   if (inlineRecipe && inlineRecipe.ingredients.length >= 4) {
     const ingredientsText = inlineRecipe.ingredients.map((item) => `- ${item}`).join('\n')
     const instructionsText =
@@ -1137,16 +1148,7 @@ function extractTextFromHTML(html: string): string {
 
     const structuredParts: string[] = []
 
-    const ingredientLines = ensureArray(metadata.recipeIngredient)
-      .map((item) => {
-        if (!item) return ''
-        if (typeof item === 'string') return item
-        if (typeof item === 'object' && 'text' in item && item.text) return String(item.text)
-        if (typeof item === 'object' && 'name' in item && item.name) return String(item.name)
-        return ''
-      })
-      .map((line) => line.replace(/\s+/g, ' ').trim())
-      .filter(Boolean)
+    const ingredientLines = listJsonLdIngredients(metadata.recipeIngredient)
 
     if (ingredientLines.length > 0) {
       structuredParts.push('INGREDIENTS (SCHEMA):\n' + ingredientLines.map((line) => `- ${line}`).join('\n'))
@@ -1292,10 +1294,11 @@ function extractTextFromHTML(html: string): string {
   let text = $content.root().text()
   text = text.replace(/\u00a0/g, ' ')
   text = text.replace(/\r/g, '')
+  // Collapse runs first: the patterns below are slow on very long ones
+  text = text.replace(/[ \t]{2,}/g, ' ')
   text = text.replace(/[ \t]+\n/g, '\n')
   text = text.replace(/\n[ \t]+/g, '\n')
   text = text.replace(/\n{3,}/g, '\n\n')
-  text = text.replace(/[ \t]{2,}/g, ' ')
   text = text.trim()
 
   const hasTitle = metadataText.includes('Title: ')

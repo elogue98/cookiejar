@@ -298,8 +298,13 @@ export async function safeFetchRedirect(rawUrl: string): Promise<{ url: string }
 
 /** Older sites are not UTF-8; decoding them as such corrupts characters like ½ and °. */
 function decodeHtml(bytes: Uint8Array, headerCharset: string | null): string {
-  const declared = headerCharset ??
+  const hasUtf8Mark = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf
+  if (hasUtf8Mark) return new TextDecoder().decode(bytes)
+
+  const metaCharset =
     /<meta[^>]+charset=["']?([\w-]+)/i.exec(new TextDecoder('latin1').decode(bytes.subarray(0, 2_048)))?.[1]
+  // A meta tag that reads as ASCII cannot be UTF-16, so browsers use UTF-8 there
+  const declared = headerCharset ?? (/^(?:utf-?16|unicode|ucs-?2)/i.test(metaCharset ?? '') ? 'utf-8' : metaCharset)
   try {
     return new TextDecoder(declared || 'utf-8').decode(bytes)
   } catch {

@@ -76,6 +76,16 @@ describe('safe remote fetch', () => {
     expect(text).toContain('½ cup at 180°C')
   })
 
+  it.each([
+    ['a UTF-8 page mislabelled as UTF-16', 'text/html', '<meta charset="utf-16">'],
+    ['a UTF-8 byte order mark over the header', 'text/html; charset=iso-8859-1', '\ufeff'],
+  ])('decodes %s', async (_case, contentType, prefix) => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(
+      new Response(Buffer.from(`${prefix}½ cup`), { headers: { 'content-type': contentType } }),
+    ))
+    expect((await safeFetchText('https://example.com/recipe')).text).toContain('½ cup')
+  })
+
   it('fetches Waitrose recipe pages with a browser user-agent', async () => {
     const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
       const headers = init?.headers as Record<string, string>

@@ -103,6 +103,31 @@ describe('appendMetricMeasurement', () => {
     ['1 cup almond milk', '240 ml'],
     ['1/2 cup rice vinegar', '120 ml'],
     ['1 cup vegetable or chicken broth', '240 ml'],
+    ['1 cup vegetable or canola oil', '240 ml'],
+    ['1 cup coconut or olive oil', '240 ml'],
+    ['2 cups chicken, beef, or vegetable broth', '480 ml'],
+    ['1 cup coconut, almond, or oat milk', '240 ml'],
+    ['1 cup tomato or pasta sauce', '240 ml'],
+    ['1/2 cup butter or vegetable oil', '113 g'],
+    ['4 cups tortilla chips', '960 ml'],
+    ['1 cup pumpkin puree', '240 g'],
+    ['1 cup pumpkin', '240 ml'],
+    ['1 cup cubed pumpkin', '125 g'],
+    ['1 cup marshmallow fluff', '240 ml'],
+    ['1 cup peach preserves', '240 ml'],
+    ['1 cup coconut aminos', '240 ml'],
+    ['1 cup instant mashed potato flakes', '86 g'],
+    ['1 cup mashed sweet potato', '240 g'],
+    ['3 cups Corn Chex', '90 g'],
+    ['1 cup chopped green pepper', '150 g'],
+    ['1 cup crushed pineapple', '250 g'],
+    ['1 cup cauliflower rice', '105 g'],
+    ['1 cup couscous', '175 g'],
+    ['1 cup oat flour', '90 g'],
+    ['1 cup almond paste', '259 g'],
+    ['2 cups cubed bread, toasted in butter', '480 ml'],
+    ['2 cups croutons, for salad', '480 ml'],
+    ['1 cup cherry or grape tomatoes', '150 g'],
     ['1 cup peanut butter', '256 g'],
     ['1 cup butter, softened', '226 g'],
     ['1 cup powdered sugar', '115 g'],
@@ -125,7 +150,7 @@ describe('appendMetricMeasurement', () => {
     expect(appendMetricMeasurement(line)).toBe(`${line} (${metric})`)
   })
 
-  it.each(['1 stick cinnamon', '2 sticks of lemongrass', '3 cloves garlic', '2 carrots', '4 chicken thighs'])(
+  it.each(['1 stick cinnamon', '2 sticks of lemongrass', '2-8 oz packages cream cheese', '3 cloves garlic', '2 carrots', '4 chicken thighs'])(
     'does not invent a conversion for %s',
     (line) => {
       expect(appendMetricMeasurement(line)).toBe(line)

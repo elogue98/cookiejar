@@ -192,10 +192,16 @@ const INGREDIENT_DENSITIES: IngredientDensity[] = [
   density('stock|broth|bouillon|sauce|passata|salsa|gravy|dressing|marinade|mayonnaise|mayo|ketchup|mustard|pesto', 'ml'),
   density('oil|vinegar|wine|sherry|rum|vodka|tequila|bourbon|whiske?y|brandy|beer|stout|cider|soda|extract', 'ml'),
   density('soup|cream of (?:coconut|tartar)', 'ml'),
+  density('jam|jelly|marmalade|preserves|pie filling|(?:marshmallow )?fluff|(?:coconut |liquid )?aminos', 'ml'),
+  density('(?:tortilla|corn|potato|pita|plantain|banana) chips', 'ml'),
   density('honey|molasses|treacle|syrup|maple|agave|(?:sweetened )?condensed milk|egg whites?', 'ml'),
 
   // Baking
   density('flour', 125),
+  density('(?:oat|chick ?pea|gram|barley|hazelnut) flour', 90),
+  density('(?:spelt|rye) flour', 103),
+  density('rice flour', 142),
+  density('almond paste|marzipan', 259),
   density('almond (?:flour|meal)|ground almonds', 96),
   density('corn ?meal|polenta|grits|semolina', 160),
   density('corn ?starch|corn ?flour|(?:tapioca|potato) (?:starch|flour)|meal', 125),
@@ -204,13 +210,14 @@ const INGREDIENT_DENSITIES: IngredientDensity[] = [
   density("(?:powdered|confectioner'?s'?|confectioners’|confectioner’s|icing) sugar", 115),
   density('coconut sugar', 155),
   density('cocoa(?: powder)?|cacao(?: powder)?', 85),
-  density('chocolate|chocolate (?:chips?|chunks?|morsels?)|chips|(?:peanut butter|butterscotch|white|cinnamon) chips', 170),
+  density('chocolate(?: (?:chips?|chunks?|morsels?))?', 170),
+  density('(?:peanut butter|butterscotch|white|dark|milk|semi-?sweet|bittersweet|cinnamon|mint|baking) (?:chips|morsels)', 170),
   density('bread ?crumbs?|crumbs?', 110),
   density('panko(?: bread ?crumbs?)?', 50),
   density('fresh bread ?crumbs?', 50),
   density('mini(?:ature)? marshmallows|marshmallows?', 45),
   density('granola', 120),
-  density('cereal|rice krispies|corn ?flakes', 30),
+  density('cereal|rice krispies|(?:corn|bran) ?flakes|(?:corn |rice |wheat )?chex|cheerios', 30),
   density('nutella|(?:chocolate )?hazelnut spread', 300),
 
   // Fats and dairy
@@ -227,7 +234,7 @@ const INGREDIENT_DENSITIES: IngredientDensity[] = [
   density('(?:ricotta|cottage)(?: cheese)?', 245),
 
   // Grains, pasta and pulses
-  density('rice|quinoa|farro|barley|freekeh|millet|risotto|arborio|basmati|jasmine|couscous', 200),
+  density('rice|quinoa|farro|barley|freekeh|millet|risotto|arborio|basmati|jasmine', 200),
   density('couscous|bulgur|bulgh?ur wheat', 175),
   density('cooked [a-z -]*(?:rice|quinoa|farro|barley|couscous|bulgur|millet)', 180),
   density('oats|oatmeal', 90),
@@ -249,7 +256,7 @@ const INGREDIENT_DENSITIES: IngredientDensity[] = [
   density('coconut|coconut flakes', 85),
 
   // Leaves and herbs
-  density('spinach|kale|arugula|rocket|greens?|lettuce|chard|collards?|mizuna|mesclun|spring mix|salad|watercress', 30),
+  density('spinach|kale|arugula|rocket|greens|lettuce|chard|collards?|mizuna|mesclun|spring mix|salad|watercress', 30),
   density('cabbage|coleslaw(?: mix)?|slaw(?: mix)?|radicchio', 80),
   density('herbs?|parsley|cilantro|coriander|basil|mint|dill|thyme|tarragon|sage|rosemary|oregano', 25),
   density('chives', 48),
@@ -261,7 +268,8 @@ const INGREDIENT_DENSITIES: IngredientDensity[] = [
   density('raspberries', 125),
   density('cranberries', 100),
   density('fruit|apples?|pears?|peach(?:es)?|plums?|bananas?|mangos?|mangoes|pineapple|melon|watermelon|rhubarb|avocados?', 150),
-  density('mashed (?:[a-z]+ )*bananas?|apple ?sauce|(?:pumpkin|squash|fruit|apple|sweet potato) pur[eé]e|canned pumpkin', 240),
+  density('crushed pineapple', 250),
+  density('mashed (?:[a-z]+ )?bananas?|apple ?sauce|(?:pumpkin|squash|fruit|apple|sweet potato) pur[eé]e|canned pumpkin', 240),
 
   // Vegetables
   density('tomato(?:es)?', 180),
@@ -273,13 +281,18 @@ const INGREDIENT_DENSITIES: IngredientDensity[] = [
   density('zucchinis?|courgettes?|carrots?|cucumbers?|vegetables?|veggies?|parsnips?|asparagus', 125),
   density('water chestnuts?', 125),
   density('mashed potato(?:es)?', 210),
-  density('celery|okra|cauliflower|cauliflower florets|fennel|cauliflower rice', 105),
+  density('mashed sweet potato(?:es)?', 240),
+  density('(?:instant )?(?:mashed )?potato flakes', 86),
+  density('(?:french |crispy )?fried onions', 60),
+  density('celery|okra|cauliflower(?: (?:florets|rice))?|fennel', 105),
   density('broccoli|broccoli florets|leeks?|brussels sprouts?|kimchi', 90),
   density('eggplants?|aubergines?', 82),
-  density('onions?|shallots?|bell peppers?|peppers|capsicums?', 150),
+  density('onions?|shallots?|(?:bell|green|red|yellow|orange) peppers?|peppers|capsicums?|chil(?:i|e|li)(?:es|s)', 150),
   density('scallions?|green onions?|spring onions?', 100),
   density('peas|corn|corn kernels|sweet ?corn|edamame', 150),
-  density('squash|pumpkin|potato(?:es)?|yams?|beets?|beetroots?|turnips?|swedes?|rutabagas?', 145),
+  density('pumpkin', 'ml'),
+  density('(?:cubed|diced|chopped) (?:[a-z]+ )?pumpkin', 125),
+  density('squash|potato(?:es)?|yams?|beets?|beetroots?|turnips?|swedes?|rutabagas?', 145),
   density('olives?|capers|pickles?|artichokes?|artichoke hearts', 140),
 
   // Protein
@@ -303,6 +316,8 @@ const NUMBER_PATTERN = [
 ].join('|')
 const RANGE_PATTERN = '\\s*(?:-|–|—|−|\\bto\\b|\\bthrough\\b|\\bthru\\b|\\bor\\b)\\s*'
 const QUANTITY_PATTERN = new RegExp(`^(${NUMBER_PATTERN})(?:${RANGE_PATTERN}(${NUMBER_PATTERN}))?`, 'i')
+const PACKAGE_PATTERN =
+  /^[\s-]*(?:packages?|pkgs?|packets?|cans?|tins?|jars?|bags?|box(?:es)?|bottles?|cartons?|containers?|blocks?|tubs?)\b/i
 const EXTRA_AMOUNT_PATTERN = new RegExp(`^[\\s,]*(?:(?:plus|and|&|\\+)\\s*)?(${NUMBER_PATTERN})`, 'i')
 
 /**
@@ -436,6 +451,11 @@ function parseMeasurement(text: string): Measurement | null {
   }
 
   let ingredientText = remainder.slice(unitMatch.length)
+  // "2-8 oz packages" is two packages, not a range from 2 to 8 ounces
+  if (quantityMatch.values.length > 1 && PACKAGE_PATTERN.test(ingredientText)) {
+    return null
+  }
+
   let extra: Measurement['extra'] = null
 
   const extraQuantity = ingredientText.match(EXTRA_AMOUNT_PATTERN)
@@ -526,13 +546,24 @@ function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
-/** The ingredient's name without preparation notes, alternatives or asides. */
-function ingredientName(text: string): string {
+const SHARED_NOUN = 'stock|broth|bouillon|juice|vinegar|wine|milk|cream|oil|sauce|butter|sugar|flour|syrup|jam'
+// "vegetable or canola oil" and "chicken, beef, or vegetable broth" name one
+// ingredient, but "butter or vegetable oil" names two.
+const SHARED_NOUN_PATTERN = new RegExp(
+  `(?:[\\w-]+,\\s*)*\\b(?!(?:${SHARED_NOUN}|honey|water)\\b)[\\w-]+,?\\s+or\\s+([\\w-]+\\s+(?:${SHARED_NOUN}))\\b`,
+  'gi'
+)
+
+/** Drop asides and what the ingredient is prepared with or used for. */
+function withoutAsides(text: string): string {
   return text
     .replace(/\([^)]*\)/g, ' ')
-    // "vegetable or chicken broth" is one liquid, not a vegetable
-    .replace(/[\w-]+\s+or\s+[\w-]+\s+(stock|broth|bouillon|juice|vinegar|wine|milk)\b/gi, '$1')
-    .split(/[,;(]|\s(?:or|in|with|for|from|such as|like|plus)\s/i)[0]
+    .split(/[(]|(?:^|[\s,])(?:in|with|for|from|such as|like|plus)\s/i)[0]
+}
+
+/** The ingredient's name without preparation notes or alternatives. */
+function ingredientName(text: string): string {
+  return text.replace(SHARED_NOUN_PATTERN, '$1').split(/[,;]|\sor\s/i)[0]
 }
 
 function findDensity(text: string): IngredientDensity | null {
@@ -568,7 +599,8 @@ function determineConversion(measurement: Measurement): MetricConversion | null 
     }
   }
 
-  const match = findDensity(ingredientName(ingredientText)) ?? findDensity(ingredientText)
+  const described = withoutAsides(ingredientText)
+  const match = findDensity(ingredientName(described)) ?? findDensity(described)
   if (match && match.cup !== 'ml' && unit.id !== 'fluid_ounce') {
     return {
       metricUnit: 'g',

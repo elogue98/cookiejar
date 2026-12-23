@@ -153,6 +153,15 @@ describe('POST /api/import/ai', () => {
     expect(prompt).not.toContain('margarine')
   })
 
+  it('keeps a recipe whose wrapper is merely named comments', async () => {
+    mocks.safeFetchText.mockResolvedValue({
+      text: `<div class="post comments"><h1>Challah</h1><p>Mix the honey.</p></div><p>${' '.repeat(200_000)}</p>`,
+    })
+    const ai = await mockAi(aiRecipe)
+    await importRecipe({ url: 'https://example.com/challah' })
+    expect(ai.mock.calls[0][0][1].content).toContain('Mix the honey.')
+  })
+
   it('ignores blank schema times and tolerates raw line breaks in JSON-LD', async () => {
     mocks.safeFetchText.mockResolvedValue({
       text: `<script type="application/ld+json">{"@type":"Recipe","name":"Lasagna","prepTime":"PT1H","cookTime":"PT0S",
@@ -167,6 +176,7 @@ describe('POST /api/import/ai', () => {
     expect(prompt).toContain('Prep Time: PT1H')
     expect(prompt).not.toContain('PT0S')
     expect(mocks.insert.mock.calls[0][0].ingredients[0].items).toEqual(['1 lb beef'])
+    expect(mocks.insert.mock.calls[0][0].instructions[0].steps).toEqual(['Brown the beef.', 'Bake.'])
   })
 
   it('splits a method published as one very long block', async () => {
@@ -270,6 +280,19 @@ describe('extractStructuredRecipeDataFromHTML', () => {
           'Bake until bottoms are beginning to crisp.',
         ],
       }],
+    })
+  })
+
+  it('splits numbered lines and newline-separated ingredients', async () => {
+    const { extractStructuredRecipeDataFromHTML } = await import('./route')
+    const html = `<script type="application/ld+json">{"@type":"Recipe","recipeIngredient":"1 cup flour
+2 eggs","recipeInstructions":[{"@type":"HowToStep","text":"1. Mix.
+2. Rest."},{"@type":"HowToStep","text":"3. Bake until
+golden."}]}</script>`
+
+    expect(extractStructuredRecipeDataFromHTML(html)).toEqual({
+      ingredientSections: [{ items: ['1 cup flour', '2 eggs'] }],
+      instructionSections: [{ steps: ['Mix.', 'Rest.', 'Bake until golden.'] }],
     })
   })
 
