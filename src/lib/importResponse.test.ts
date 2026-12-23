@@ -20,5 +20,5 @@ it('explains an upstream failure without displaying an HTML error page', async (
 
 it('explains an import timeout', async () => {
   await expect(readImportResponse(new Response('FUNCTION_INVOCATION_TIMEOUT', { status: 504 })))
-    .rejects.toThrow('The import took too long. Please try again with a cropped image or paste the recipe text.')
+    .rejects.toThrow('The import took too long. Please try again, use a cropped image, or paste the recipe text.')
 })

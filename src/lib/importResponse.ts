@@ -9,7 +9,7 @@ export async function readImportResponse<T>(response: Response): Promise<ImportR
       throw new Error('The image is too large to import. Try a smaller image or crop it to just the recipe.')
     }
     if (response.status === 504) {
-      throw new Error('The import took too long. Please try again with a cropped image or paste the recipe text.')
+      throw new Error('The import took too long. Please try again, use a cropped image, or paste the recipe text.')
     }
     throw new Error('The import service returned an unexpected response. Please try again.')
   }

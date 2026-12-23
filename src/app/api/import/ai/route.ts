@@ -13,13 +13,14 @@ import {
   formatMetadataForNotes,
 } from '@/lib/recipeFormatting'
 import { generateTagsForRecipe } from '@/lib/aiTagging'
+import { decodeHtmlEntities } from '@/lib/htmlEntities'
+import { parseIsoDurationMinutes } from '@/lib/recipeTime'
 import { SafeFetchError, safeFetchImage, safeFetchText } from '@/lib/safeFetch'
 import { createSignedRecipeImageUrl } from '@/lib/imageUrls'
 import { toRecipeResponse } from '@/lib/recipeResponses'
 import { ApiError, apiErrorResponse } from '@/lib/apiErrors'
 import {
   assertRequestContentLength,
-  assertTextLimit,
   MAX_AI_TEXT_CHARS,
   MAX_HTML_BYTES,
   httpUrlSchema,
@@ -36,6 +37,9 @@ import {
 import { RECIPE_IMPORT_JSON_SCHEMA, RECIPE_INTRODUCTION_RULE, recipeImportOutputSchema } from '@/lib/recipeIntroduction'
 import OpenAI from 'openai'
 import * as cheerio from 'cheerio'
+
+// Fetching, extraction and tagging regularly take 30 seconds or more.
+export const maxDuration = 300
 
 const openai = new OpenAI({
   apiKey: process.env.OPENAI_API_KEY!,
@@ -190,6 +194,28 @@ const matchesSchemaType = (value: unknown, target: string): boolean => {
   return false
 }
 
+/** Tolerates raw line breaks inside strings, a common mistake in hand-built JSON-LD. */
+const parseJsonLd = (raw: string | null): unknown => {
+  const json = raw || '{}'
+  try {
+    return JSON.parse(json)
+  } catch {
+    const repaired = json.replace(/"[^"\\]*(?:\\[\s\S][^"\\]*)*"/g, (text) =>
+      text.replace(/\r?\n/g, '\\n').replace(/[\u0000-\u001f]+/g, ' '))
+    return JSON.parse(repaired)
+  }
+}
+
+/** Ingredients may be strings, objects, or one string with a line per ingredient. */
+const listJsonLdIngredients = (value: unknown): string[] =>
+  ensureArray(value)
+    .flatMap((item) => {
+      const text = isObject(item) ? item.text || item.name : item
+      return typeof text === 'string' ? text.split(/[\r\n]+/) : []
+    })
+    .map((line) => normalizeText(decodeHtmlEntities(line)))
+    .filter(Boolean)
+
 const findRecipeNode = (data: unknown): JsonLdRecipe | null => {
   if (Array.isArray(data)) {
     for (const entry of data) {
@@ -247,6 +273,16 @@ const resolveImageUrl = (value: unknown, baseUrl: string): string | null => {
   return null
 }
 
+// Enough for a long recipe page without the reader comments that follow it.
+const MAX_SOURCE_CHARS = 60_000
+// The page's own recipe data already holds the ingredients and method, so the
+// AI only needs the surrounding context.
+const MAX_SOURCE_CHARS_WITH_RECIPE_DATA = 8_000
+
+// Readers post their own variations, which must not be mistaken for the recipe.
+const COMMENT_SELECTOR =
+  '#comments, #respond, #disqus_thread, .comments, .comments-area, .comment-list, .commentlist, .comment, .comment-content'
+
 const FRACTION_CHARACTERS = '¼½¾⅓⅔⅛⅜⅝⅞'
 const QUANTITY_PATTERN = new RegExp(`[0-9${FRACTION_CHARACTERS}\\/]+`)
 
@@ -254,6 +290,103 @@ function normalizeText(value?: string | null): string {
   if (!value) return ''
   return value.replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim()
 }
+
+// Some publishers (e.g. Delish) dump every search facet into recipeCuisine and
+// recipeCategory. A long list says nothing about the dish, so leave it out.
+const MAX_SCHEMA_LABELS = 3
+const MAX_LABEL_CHARS = 200
+
+function formatSchemaLabels(value: unknown): string | null {
+  const labels = ensureArray(value)
+    .filter((label): label is string => typeof label === 'string')
+    .map((label) => normalizeText(decodeHtmlEntities(label)))
+    .filter(Boolean)
+  if (labels.length === 0 || labels.length > MAX_SCHEMA_LABELS) return null
+  return labels.join(', ')
+}
+
+const optionalText = (value: unknown, maxChars = MAX_LABEL_CHARS): string | null => {
+  const text = typeof value === 'string' ? value.trim() : ''
+  return text && text.length <= maxChars ? text : null
+}
+
+const optionalUrl = (value: unknown): string | null => {
+  const parsed = httpUrlSchema.safeParse(value)
+  return parsed.success ? parsed.data : null
+}
+
+const optionalAmount = (value: unknown): number | null =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
+
+/** Publishers send "PT0S" for times they never filled in. */
+function isUsableTime(value: unknown): value is string {
+  if (typeof value !== 'string' || !value.trim()) return false
+  return parseIsoDurationMinutes(value) !== 0 && !/^0+\s*(?:m|min|mins|minutes?|h|hrs?|hours?)?$/i.test(value.trim())
+}
+
+/**
+ * Everything except the title, introduction, ingredients and method is
+ * optional, so one unusable value is dropped rather than failing the import.
+ */
+function sanitizeOptionalFields(parsed: Record<string, unknown>) {
+  const time = (value: unknown) => (isUsableTime(value) ? optionalText(value) : null)
+  const servings = optionalAmount(parsed.servings)
+  const nutrition = isObject(parsed.nutrition) ? parsed.nutrition : null
+  const calories = optionalAmount(nutrition?.calories)
+
+  return {
+    sourceUrl: optionalUrl(parsed.sourceUrl),
+    image: optionalUrl(parsed.image),
+    servings: servings && Math.round(servings) > 0 ? Math.round(servings) : null,
+    prepTime: time(parsed.prepTime),
+    cookTime: time(parsed.cookTime),
+    totalTime: time(parsed.totalTime),
+    cuisine: optionalText(parsed.cuisine),
+    mealType: optionalText(parsed.mealType),
+    nutrition: nutrition && {
+      calories: calories === null ? null : Math.round(calories),
+      protein: optionalAmount(nutrition.protein),
+      fat: optionalAmount(nutrition.fat),
+      carbs: optionalAmount(nutrition.carbs),
+    },
+    tags: ensureArray(parsed.tags)
+      .map((tag) => optionalText(tag, 50))
+      .filter((tag): tag is string => tag !== null)
+      .slice(0, 30),
+  }
+}
+
+const MAX_STEP_CHARS = 2_000
+
+/** Some sites publish the whole method as one block; split it between sentences. */
+function splitLongStep(step: string): string[] {
+  if (step.length <= MAX_STEP_CHARS) return [step]
+  const parts: string[] = []
+  for (const sentence of step.split(/(?<=[.!?])\s+/)) {
+    const last = parts[parts.length - 1]
+    if (last !== undefined && last.length + sentence.length < MAX_STEP_CHARS / 2) {
+      parts[parts.length - 1] = `${last} ${sentence}`
+    } else {
+      parts.push(sentence)
+    }
+  }
+  return parts
+}
+
+const USER_FACING_FETCH_ERRORS: Array<[RegExp, string]> = [
+  [/HTTP (?:401|402|403|406|429|451)\b/, 'This website blocks automatic imports. Copy the recipe and use Paste Text in the Import Recipe window.'],
+  [/HTTP (?:404|410)\b/, 'That page could not be found. Check the link and try again.'],
+  [/timed out/, 'The website took too long to respond. Try again, or use Paste Text in the Import Recipe window.'],
+  [/content type/, 'That link is not a web page. Use the link to the recipe page itself.'],
+]
+
+function describeFetchError(error: unknown): string {
+  const reason = error instanceof SafeFetchError ? error.message : ''
+  return USER_FACING_FETCH_ERRORS.find(([pattern]) => pattern.test(reason))?.[1] ??
+    'Could not open that link. Check it and try again, or use Paste Text in the Import Recipe window.'
+}
+
+class NoRecipeFoundError extends Error {}
 
 function formatNotes(notes: string): string {
   if (!notes) return ''
@@ -553,7 +686,7 @@ function extractPluginStructuredData(html: string): WprmStructuredData | null {
 
 function extractInstructionStepsFromJsonLd(entries: unknown): StructuredInstructionSection[] {
   const stripStepNumber = (text: string) => text.replace(/^\s*(?:step\s*)?\d+[.)]\s*/i, '').trim()
-  const textToSteps = (text: string): string[] => {
+  const textToSteps = (text: string, isSingleStep = false): string[] => {
     const trimmed = text.trim()
     if (!trimmed) return []
 
@@ -569,9 +702,11 @@ function extractInstructionStepsFromJsonLd(entries: unknown): StructuredInstruct
       }
     }
 
+    // Line breaks inside one of several HowToSteps are soft wraps, not new steps,
+    // unless the next line carries its own step number.
     return trimmed
-      .split(/\r?\n+/)
-      .map((line) => stripStepNumber(normalizeText(line.replace(/<[^>]+>/g, ' '))))
+      .split(isSingleStep ? /[\r\n]+(?=\s*(?:step\s*)?\d{1,2}[.)]\s)/i : /[\r\n]+/)
+      .map((line) => stripStepNumber(normalizeText(decodeHtmlEntities(line.replace(/<[^<>]+>/g, ' ')))))
       .filter(Boolean)
   }
 
@@ -585,7 +720,7 @@ function extractInstructionStepsFromJsonLd(entries: unknown): StructuredInstruct
     }
   }
 
-  const collectSteps = (entry: unknown): string[] => {
+  const collectSteps = (entry: unknown, siblingCount: number): string[] => {
     if (entry === undefined || entry === null) return []
 
     if (typeof entry === 'string') {
@@ -597,21 +732,22 @@ function extractInstructionStepsFromJsonLd(entries: unknown): StructuredInstruct
     const record = entry as Record<string, unknown>
     const textCandidate =
       record['text'] ?? record['description'] ?? record['name'] ?? record['step']
+    const isSingleStep = siblingCount > 1 && matchesSchemaType(record['@type'], 'HowToStep')
     const ownSteps =
-      typeof textCandidate === 'string' ? textToSteps(textCandidate) : []
+      typeof textCandidate === 'string' ? textToSteps(textCandidate, isSingleStep) : []
     const childSteps = ensureArray(record['itemListElement'] ?? record['steps'])
-      .flatMap((child) => collectSteps(child))
+      .flatMap((child, _, siblings) => collectSteps(child, siblings.length))
 
     return [...ownSteps, ...childSteps]
   }
 
-  ensureArray(entries).forEach((entry) => {
+  ensureArray(entries).forEach((entry, _, siblings) => {
     if (isObject(entry) && matchesSchemaType(entry['@type'], 'HowToSection')) {
       pushDefaultSteps()
       const nameCandidate = entry['name'] ?? entry['heading'] ?? entry['section']
       const sectionName = typeof nameCandidate === 'string' ? normalizeText(nameCandidate) : ''
       const steps = ensureArray(entry['itemListElement'] ?? entry['steps'])
-        .flatMap((child) => collectSteps(child))
+        .flatMap((child, _, siblings) => collectSteps(child, siblings.length))
 
       if (steps.length > 0) {
         sections.push({
@@ -622,7 +758,7 @@ function extractInstructionStepsFromJsonLd(entries: unknown): StructuredInstruct
       return
     }
 
-    defaultSteps.push(...collectSteps(entry))
+    defaultSteps.push(...collectSteps(entry, siblings.length))
   })
 
   pushDefaultSteps()
@@ -635,18 +771,11 @@ function extractJsonLdStructuredData(html: string): WprmStructuredData | null {
 
   $('script[type="application/ld+json"]').each((_, el) => {
     try {
-      const jsonData = JSON.parse($(el).html() || '{}')
+      const jsonData = parseJsonLd($(el).html())
       const recipe = findRecipeNode(jsonData)
       if (!recipe) return undefined
 
-      const ingredientItems = ensureArray(recipe.recipeIngredient)
-        .map((item) => {
-          if (typeof item === 'string') return normalizeText(item)
-          if (isObject(item) && typeof item.text === 'string') return normalizeText(item.text)
-          if (isObject(item) && typeof item.name === 'string') return normalizeText(item.name)
-          return ''
-        })
-        .filter(Boolean)
+      const ingredientItems = listJsonLdIngredients(recipe.recipeIngredient)
 
       const instructionSections = extractInstructionStepsFromJsonLd(recipe.recipeInstructions)
       const ingredientSections =
@@ -712,7 +841,7 @@ function extractImageFromHTML(html: string, baseUrl: string): string | null {
 
   scripts.each((_, el) => {
     try {
-      const jsonData = JSON.parse($(el).html() || '{}')
+      const jsonData = parseJsonLd($(el).html())
       const foundRecipe = findRecipeNode(jsonData)
       if (foundRecipe && foundRecipe.image !== undefined) {
         const resolved = resolveImageUrl(foundRecipe.image, baseUrl)
@@ -897,6 +1026,10 @@ function extractTextFromHTML(html: string): string {
   }
 
   const $ = cheerio.load(html)
+  $(COMMENT_SELECTOR)
+    .not('html, body, main, article')
+    .filter((_, el) => $(el).find('h1, [itemprop="recipeIngredient"], .wprm-recipe, .tasty-recipes').length === 0)
+    .remove()
 
   // First, extract JSON-LD Recipe schema metadata if present
   const scripts = $('script[type="application/ld+json"]')
@@ -904,7 +1037,7 @@ function extractTextFromHTML(html: string): string {
 
   scripts.each((_, el) => {
     try {
-      const jsonData = JSON.parse($(el).html() || '{}')
+      const jsonData = parseJsonLd($(el).html())
       const recipe = findRecipeNode(jsonData)
 
       if (recipe) {
@@ -918,9 +1051,15 @@ function extractTextFromHTML(html: string): string {
     return undefined
   })
 
+  const pageTitle = normalizeText($('h1').first().text()) ||
+    normalizeText($('meta[property="og:title"]').attr('content')) ||
+    normalizeText($('title').first().text())
+  const titleText = pageTitle ? `Page title: ${pageTitle}\n\n` : ''
+
   // If the page has a compact inline recipe block (like Guardian articles),
   // extract that first to reduce hallucinations.
-  const inlineRecipe = detectInlineRecipe($)
+  const schemaIngredients = (recipeMetadata as JsonLdRecipe | null)?.recipeIngredient
+  const inlineRecipe = listJsonLdIngredients(schemaIngredients).length > 0 ? null : detectInlineRecipe($)
   if (inlineRecipe && inlineRecipe.ingredients.length >= 4) {
     const ingredientsText = inlineRecipe.ingredients.map((item) => `- ${item}`).join('\n')
     const instructionsText =
@@ -928,13 +1067,9 @@ function extractTextFromHTML(html: string): string {
         ? inlineRecipe.instructions.map((step, idx) => `${idx + 1}. ${step}`).join('\n')
         : ''
 
-    let text = `=== Ingredients ===\n${ingredientsText}\n`
+    let text = `${titleText}=== Ingredients ===\n${ingredientsText}\n`
     if (instructionsText) {
       text += `\n=== Instructions ===\n${instructionsText}\n`
-    }
-
-    if (metadataText) {
-      text = `${metadataText}${text}`
     }
 
     return text.trim()
@@ -944,23 +1079,16 @@ function extractTextFromHTML(html: string): string {
   if (recipeMetadata) {
     const metadata = recipeMetadata as JsonLdRecipe
     const metadataParts: string[] = []
+    if (typeof metadata.name === 'string') metadataParts.push(`Title: ${normalizeText(decodeHtmlEntities(metadata.name))}`)
     if (metadata.description) metadataParts.push(`Description: ${metadata.description}`)
     if (metadata.recipeYield) metadataParts.push(`Servings: ${metadata.recipeYield}`)
-    if (metadata.prepTime) metadataParts.push(`Prep Time: ${metadata.prepTime}`)
-    if (metadata.cookTime) metadataParts.push(`Cook Time: ${metadata.cookTime}`)
-    if (metadata.totalTime) metadataParts.push(`Total Time: ${metadata.totalTime}`)
-    if (metadata.recipeCuisine) {
-      const cuisine = Array.isArray(metadata.recipeCuisine)
-        ? metadata.recipeCuisine.join(', ')
-        : metadata.recipeCuisine
-      metadataParts.push(`Cuisine: ${cuisine}`)
-    }
-    if (metadata.recipeCategory) {
-      const category = Array.isArray(metadata.recipeCategory)
-        ? metadata.recipeCategory.join(', ')
-        : metadata.recipeCategory
-      metadataParts.push(`Category: ${category}`)
-    }
+    if (isUsableTime(metadata.prepTime)) metadataParts.push(`Prep Time: ${metadata.prepTime}`)
+    if (isUsableTime(metadata.cookTime)) metadataParts.push(`Cook Time: ${metadata.cookTime}`)
+    if (isUsableTime(metadata.totalTime)) metadataParts.push(`Total Time: ${metadata.totalTime}`)
+    const cuisine = formatSchemaLabels(metadata.recipeCuisine)
+    if (cuisine) metadataParts.push(`Cuisine: ${cuisine}`)
+    const category = formatSchemaLabels(metadata.recipeCategory)
+    if (category) metadataParts.push(`Category: ${category}`)
     // Extract nutrition - handle both direct nutrition object and nutrition property
     const nutrition = (metadata.nutrition || metadata.nutritionInformation) as JsonLdNutrition | string | null
     if (nutrition) {
@@ -1020,16 +1148,7 @@ function extractTextFromHTML(html: string): string {
 
     const structuredParts: string[] = []
 
-    const ingredientLines = ensureArray(metadata.recipeIngredient)
-      .map((item) => {
-        if (!item) return ''
-        if (typeof item === 'string') return item
-        if (typeof item === 'object' && 'text' in item && item.text) return String(item.text)
-        if (typeof item === 'object' && 'name' in item && item.name) return String(item.name)
-        return ''
-      })
-      .map((line) => line.replace(/\s+/g, ' ').trim())
-      .filter(Boolean)
+    const ingredientLines = listJsonLdIngredients(metadata.recipeIngredient)
 
     if (ingredientLines.length > 0) {
       structuredParts.push('INGREDIENTS (SCHEMA):\n' + ingredientLines.map((line) => `- ${line}`).join('\n'))
@@ -1175,21 +1294,15 @@ function extractTextFromHTML(html: string): string {
   let text = $content.root().text()
   text = text.replace(/\u00a0/g, ' ')
   text = text.replace(/\r/g, '')
+  // Collapse runs first: the patterns below are slow on very long ones
+  text = text.replace(/[ \t]{2,}/g, ' ')
   text = text.replace(/[ \t]+\n/g, '\n')
   text = text.replace(/\n[ \t]+/g, '\n')
   text = text.replace(/\n{3,}/g, '\n\n')
-  text = text.replace(/[ \t]{2,}/g, ' ')
   text = text.trim()
 
-  if (metadataText) {
-    text = `${metadataText}${text}`
-  }
-
-  if (text.length > 8000) {
-    text = text.substring(0, 8000) + '...'
-  }
-
-  return text
+  const hasTitle = metadataText.includes('Title: ')
+  return `${hasTitle ? '' : titleText}${metadataText}${text}`
 }
 
 /**
@@ -1200,11 +1313,18 @@ export async function extractRecipeWithAI(
   contentType: 'html' | 'text' | 'image_ocr',
   structuredData: WprmStructuredData | null = null,
 ): Promise<RecipeExtraction> {
+  const hasRecipeData = Boolean(
+    structuredData?.ingredientSections.length && structuredData.instructionSections.length,
+  )
+  const source = content.slice(0, hasRecipeData ? MAX_SOURCE_CHARS_WITH_RECIPE_DATA : MAX_SOURCE_CHARS)
+
   const systemPrompt = `You are the CookieJar Recipe AI Assistant. Your job is to take a user-submitted recipe (ingredients + instructions + optional metadata) and normalize it into CookieJar's structured format.
 
 ${RECIPE_INTRODUCTION_RULE}
 
 ### RULES:
+
+0. **NEVER invent a recipe.** If the content does not contain a recipe with ingredients (for example a news story, a list of links, a login page or an error page), return empty ingredientSections and instructionSections.
 
 1. **NEVER change existing instructions.**
    - If instructions are present (even if messy or poorly formatted), ONLY clean, reformat, and restructure them.
@@ -1412,7 +1532,7 @@ IMPORTANT:
    - IMPORTANT: If the only section header is generic like "Instructions", "Ingredients", "Method", or "Directions", leave section empty and don't include it as a step/item.
 
 HTML Content:
-${content.substring(0, 8000)}`
+${source}`
     : contentType === 'image_ocr'
       ? `Extract the recipe from this OCR text extracted from an image. The text may have formatting issues, handwriting artifacts, or screenshot formatting - be flexible and intelligent in parsing.
 
@@ -1450,7 +1570,7 @@ IMPORTANT:
    - If multiple blocks are clearly separate but unlabeled, infer a short descriptive heading (e.g., "Topping", "Assembly") instead of leaving sections blank.
 
 OCR Text:
-${content.substring(0, 8000)}`
+${source}`
       : `Extract the recipe from this pasted text content. The text may be from any source: copied recipes, handwritten notes converted to text, screenshots, etc.
 
 Handle:
@@ -1485,7 +1605,7 @@ IMPORTANT:
    - Only create a new heading if the content clearly contains multiple unlabeled groups that would confuse the user without a label.
 
 Text Content:
-${content.substring(0, 8000)}`
+${source}`
 
   const response = await aiComplete(
     [
@@ -1500,7 +1620,7 @@ ${content.substring(0, 8000)}`
     ],
     {
       temperature: 0.2, // Low temperature for consistent extraction
-      max_tokens: 4000, // Enough for full recipe
+      max_tokens: 12_000, // A long recipe cut off mid-JSON cannot be imported
       response_format: {
         type: 'json_schema',
         json_schema: { name: 'recipe_extraction', strict: true, schema: RECIPE_IMPORT_JSON_SCHEMA },
@@ -1542,7 +1662,10 @@ ${content.substring(0, 8000)}`
       if (!isObject(section)) return section
       return {
         ...section,
-        section: typeof section.section === 'string' ? section.section : null,
+        section: optionalText(section.section),
+        ...(Array.isArray(section.steps)
+          ? { steps: section.steps.flatMap((step) => typeof step === 'string' ? splitLongStep(step) : [step]) }
+          : {}),
       }
     })
   }
@@ -1550,18 +1673,9 @@ ${content.substring(0, 8000)}`
   const parsedWithDefaults = {
     ...parsed,
     description: parsed.description ?? null,
-    sourceUrl: parsed.sourceUrl ?? null,
-    image: parsed.image ?? null,
-    servings: parsed.servings ?? null,
-    prepTime: parsed.prepTime ?? null,
-    cookTime: parsed.cookTime ?? null,
-    totalTime: parsed.totalTime ?? null,
-    cuisine: parsed.cuisine ?? null,
-    mealType: parsed.mealType ?? null,
-    nutrition: parsed.nutrition ?? null,
+    ...sanitizeOptionalFields(parsed),
     ingredientSections: normalizeSections(parsed.ingredientSections),
     instructionSections: normalizeSections(parsed.instructionSections),
-    tags: parsed.tags ?? null,
   }
 
   const parsedWithStructuredData = structuredData
@@ -1575,6 +1689,17 @@ ${content.substring(0, 8000)}`
           : {}),
       }
     : parsedWithDefaults
+
+  const countEntries = (sections: unknown, key: 'items' | 'steps') =>
+    ensureArray(sections)
+      .flatMap((section) => isObject(section) ? ensureArray(section[key]) : [])
+      .filter((entry) => typeof entry === 'string' && entry.trim()).length
+  if (
+    countEntries(parsedWithStructuredData.ingredientSections, 'items') === 0 ||
+    countEntries(parsedWithStructuredData.instructionSections, 'steps') === 0
+  ) {
+    throw new NoRecipeFoundError('No recipe found in the source')
+  }
 
   // Validate with zod schema
   const validated = recipeImportOutputSchema.parse(parsedWithStructuredData)
@@ -1689,7 +1814,7 @@ export async function POST(req: Request) {
           reason: error instanceof SafeFetchError ? error.message : 'Recipe extraction failed',
         })
         return NextResponse.json(
-          { success: false, error: 'Could not fetch the source URL', code: 'REMOTE_FETCH_FAILED' },
+          { success: false, error: describeFetchError(error), code: 'REMOTE_FETCH_FAILED' },
           { status: 502 }
         )
       }
@@ -1783,13 +1908,21 @@ export async function POST(req: Request) {
       )
     }
 
-    assertTextLimit(content, MAX_AI_TEXT_CHARS)
+    if (contentSourceType === 'text' && content.length > MAX_SOURCE_CHARS) {
+      throw new ApiError(413, 'PAYLOAD_TOO_LARGE', 'That is too much text to import. Paste only the recipe.')
+    }
 
     // Extract recipe using AI
     let extractedRecipe: RecipeExtraction
     try {
       extractedRecipe = await extractRecipeWithAI(content, contentSourceType, structuredRecipeData)
     } catch (error) {
+      if (error instanceof NoRecipeFoundError) {
+        return NextResponse.json(
+          { success: false, error: 'No recipe was found there. Use a link to a single recipe, or paste its text.', code: 'NO_RECIPE_FOUND' },
+          { status: 422 }
+        )
+      }
       console.error('Error extracting recipe with AI:', error)
       return NextResponse.json(
         { success: false, error: 'Could not extract a recipe from the source', code: 'AI_EXTRACTION_FAILED' },
@@ -1797,28 +1930,8 @@ export async function POST(req: Request) {
       )
     }
 
-    if (structuredRecipeData) {
-      const overrides: Partial<RecipeExtraction> = {}
-      if (structuredRecipeData.ingredientSections.length > 0) {
-        overrides.ingredientSections = structuredRecipeData.ingredientSections.map((section) => ({
-          section: section.section ?? null,
-          items: section.items,
-        }))
-      }
-      if (structuredRecipeData.instructionSections.length > 0) {
-        overrides.instructionSections = structuredRecipeData.instructionSections.map((section) => ({
-          section: section.section ?? null,
-          steps: section.steps,
-        }))
-      }
-
-      if (Object.keys(overrides).length > 0) {
-        extractedRecipe = { ...extractedRecipe, ...overrides }
-      }
-    }
-
-    // Use sourceUrl from extracted recipe if available, otherwise use provided URL
-    const finalSourceUrl = extractedRecipe.sourceUrl || sourceUrl
+    // The link the user gave us is reliable; the AI's reading of the page is not
+    const finalSourceUrl = sourceUrl || extractedRecipe.sourceUrl
 
     // Prepare recipe data for Supabase (store structured sections to keep headers)
     const ingredients = await normalizeIngredientSections(

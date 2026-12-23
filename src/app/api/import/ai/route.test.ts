@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('@/lib/supabase/server', () => ({
   createServerClient: vi.fn(),
@@ -27,6 +27,191 @@ vi.mock('openai', () => ({
     }
   }),
 }))
+
+const mocks = vi.hoisted(() => ({ insert: vi.fn(), safeFetchText: vi.fn() }))
+
+vi.mock('@/lib/apiSecurity', () => ({
+  authenticateApiRequest: vi.fn(async () => ({ profile: { profileId: 'profile-1' } })),
+  checkApiRateLimit: vi.fn(async () => null),
+}))
+
+vi.mock('@/lib/safeFetch', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/safeFetch')>()),
+  safeFetchText: mocks.safeFetchText,
+  safeFetchImage: vi.fn(async () => { throw new Error('no image') }),
+}))
+
+vi.mock('@/lib/recipeResponses', () => ({
+  toRecipeResponse: vi.fn(async (_supabase: unknown, recipe: unknown) => recipe),
+}))
+
+const aiRecipe = {
+  title: 'Smashed Potatoes',
+  description: 'Crispy garlic potatoes.',
+  sourceUrl: null,
+  image: null,
+  servings: 4,
+  prepTime: '10 minutes',
+  cookTime: '25 minutes',
+  totalTime: '55 minutes',
+  cuisine: null,
+  mealType: 'side dish',
+  nutrition: { calories: 266, protein: 9, fat: 16, carbs: 19 },
+  ingredientSections: [{ section: null, items: ['1 lb potatoes'] }],
+  instructionSections: [{ section: null, steps: ['Bake.'] }],
+  tags: ['potatoes'],
+}
+
+const importRecipe = async (body: Record<string, string>) => {
+  const { POST } = await import('./route')
+  const response = await POST(new Request('http://localhost/api/import/ai', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  }))
+  return { status: response.status, body: await response.json() }
+}
+
+describe('POST /api/import/ai', () => {
+  beforeEach(async () => {
+    vi.clearAllMocks()
+    vi.stubEnv('OPENAI_API_KEY', '')
+    const { createServerClient } = await import('@/lib/supabase/server')
+    mocks.insert.mockImplementation((row) => ({
+      select: () => ({ single: async () => ({ data: { id: 'recipe-1', ...row }, error: null }) }),
+    }))
+    vi.mocked(createServerClient).mockResolvedValue({ from: () => ({ insert: mocks.insert }) } as never)
+  })
+
+  const mockAi = async (recipe: Record<string, unknown>) => {
+    const { aiComplete } = await import('@/lib/ai')
+    vi.mocked(aiComplete).mockResolvedValue(JSON.stringify(recipe))
+    return vi.mocked(aiComplete)
+  }
+
+  it('drops unusable optional values instead of failing the import', async () => {
+    await mockAi({
+      ...aiRecipe,
+      sourceUrl: 'N/A',
+      image: '/potatoes.jpg',
+      cuisine: 'Garlic Cuisine, '.repeat(20),
+      nutrition: { calories: 266.4, protein: -1, fat: 16, carbs: 19 },
+      tags: ['potatoes', '', 'x'.repeat(51)],
+    })
+
+    const { status } = await importRecipe({ text: 'Smashed potatoes' })
+
+    expect(status).toBe(201)
+    expect(mocks.insert.mock.calls[0][0]).toMatchObject({ cuisine: null, source_url: null, tags: ['potatoes'] })
+  })
+
+  it('refuses to save a page without a recipe', async () => {
+    await mockAi({ ...aiRecipe, ingredientSections: [{ section: null, items: [] }], instructionSections: [] })
+
+    const { status, body } = await importRecipe({ text: 'Local news' })
+
+    expect(status).toBe(422)
+    expect(body.code).toBe('NO_RECIPE_FOUND')
+    expect(mocks.insert).not.toHaveBeenCalled()
+  })
+
+  it('saves the submitted link, not one suggested by the page', async () => {
+    mocks.safeFetchText.mockResolvedValue({ text: '<h1>Potatoes</h1><p>Bake them.</p>' })
+    await mockAi({ ...aiRecipe, sourceUrl: 'https://elsewhere.example/' })
+
+    await importRecipe({ url: 'https://example.com/potatoes' })
+
+    expect(mocks.insert.mock.calls[0][0].source_url).toBe('https://example.com/potatoes')
+  })
+
+  it('reads recipes far down a long page that has no recipe data', async () => {
+    mocks.safeFetchText.mockResolvedValue({
+      text: `<title>Challah</title><article><p>${'A long story. '.repeat(1_500)}</p><p>LAST STEP</p></article>`,
+    })
+    const ai = await mockAi(aiRecipe)
+
+    await importRecipe({ url: 'https://example.com/challah' })
+
+    const prompt = ai.mock.calls[0][0][1].content
+    expect(prompt).toContain('Page title: Challah')
+    expect(prompt).toContain('LAST STEP')
+  })
+
+  it('ignores recipes that readers post in the comments', async () => {
+    const block = (name: string) =>
+      `<p>1 cup ${name}<br>2 cups flour<br>3 eggs<br>4 tbsp oil<br>5 g salt</p><p>Mix the ${name}.</p>`
+    mocks.safeFetchText.mockResolvedValue({
+      text: `<h1>Challah</h1><div class="entry-content">${block('honey')}</div>
+        <div id="comments"><div class="comment-content">${block('margarine')}<p>1 cup nuts</p></div></div>`,
+    })
+    const ai = await mockAi(aiRecipe)
+
+    await importRecipe({ url: 'https://example.com/challah' })
+
+    const prompt = ai.mock.calls[0][0][1].content
+    expect(prompt).toContain('Mix the honey.')
+    expect(prompt).not.toContain('margarine')
+  })
+
+  it('keeps a recipe whose wrapper is merely named comments', async () => {
+    mocks.safeFetchText.mockResolvedValue({
+      text: `<div class="post comments"><h1>Challah</h1><p>Mix the honey.</p></div><p>${' '.repeat(200_000)}</p>`,
+    })
+    const ai = await mockAi(aiRecipe)
+    await importRecipe({ url: 'https://example.com/challah' })
+    expect(ai.mock.calls[0][0][1].content).toContain('Mix the honey.')
+  })
+
+  it('ignores blank schema times and tolerates raw line breaks in JSON-LD', async () => {
+    mocks.safeFetchText.mockResolvedValue({
+      text: `<script type="application/ld+json">{"@type":"Recipe","name":"Lasagna","prepTime":"PT1H","cookTime":"PT0S",
+        "recipeIngredient":["1 lb beef"],"recipeInstructions":"Brown the beef.\nBake."}</script>`,
+    })
+    const ai = await mockAi({ ...aiRecipe, cookTime: '45 minutes' })
+
+    await importRecipe({ url: 'https://example.com/lasagna' })
+
+    const prompt = ai.mock.calls[0][0][1].content
+    expect(prompt).toContain('Title: Lasagna')
+    expect(prompt).toContain('Prep Time: PT1H')
+    expect(prompt).not.toContain('PT0S')
+    expect(mocks.insert.mock.calls[0][0].ingredients[0].items).toEqual(['1 lb beef'])
+    expect(mocks.insert.mock.calls[0][0].instructions[0].steps).toEqual(['Brown the beef.', 'Bake.'])
+  })
+
+  it('splits a method published as one very long block', async () => {
+    const sentence = 'Stir the sauce gently until it thickens. '
+    await mockAi({ ...aiRecipe, instructionSections: [{ section: null, steps: [sentence.repeat(80)] }] })
+
+    const { status } = await importRecipe({ text: 'Sauce' })
+
+    const steps: string[] = mocks.insert.mock.calls[0][0].instructions[0].steps
+    expect(status).toBe(201)
+    expect(steps.length).toBeGreaterThan(1)
+    expect(steps.join(' ')).toBe(sentence.repeat(80).trim())
+  })
+
+  it.each([
+    ['Remote response unavailable (HTTP 403)', 'blocks automatic imports'],
+    ['Remote response unavailable (HTTP 404)', 'could not be found'],
+    ['Remote request timed out', 'took too long'],
+    ['Remote request failed', 'Could not open that link'],
+  ])('explains "%s"', async (reason, message) => {
+    const { SafeFetchError } = await import('@/lib/safeFetch')
+    mocks.safeFetchText.mockRejectedValue(new SafeFetchError(reason))
+
+    const { status, body } = await importRecipe({ url: 'https://example.com/recipe' })
+
+    expect(status).toBe(502)
+    expect(body.error).toContain(message)
+  })
+
+  it('rejects oversized pasted text rather than silently cutting it', async () => {
+    const { status, body } = await importRecipe({ text: 'x'.repeat(60_001) })
+    expect(status).toBe(413)
+    expect(body.error).toContain('Paste only the recipe')
+  })
+})
 
 describe('extractStructuredRecipeDataFromHTML', () => {
   it('extracts Happy Foodie-style JSON-LD ingredients and HTML paragraph instructions', async () => {
@@ -73,6 +258,80 @@ describe('extractStructuredRecipeDataFromHTML', () => {
         },
       ],
     })
+  })
+
+  it('keeps soft-wrapped HowToSteps whole and decodes entities', async () => {
+    const { extractStructuredRecipeDataFromHTML } = await import('./route')
+    const recipe = {
+      '@type': 'Recipe',
+      recipeIngredient: ['1 lb. baby Yukon Gold&nbsp;potatoes'],
+      recipeInstructions: [
+        { '@type': 'HowToStep', text: 'Cover potatoes with water and add\r\na pinch of salt.\r\nDrain.' },
+        { '@type': 'HowToStep', text: 'Bake until bottoms are beginning to\r\ncrisp.' },
+      ],
+    }
+    const html = `<script type="application/ld+json">${JSON.stringify([recipe])}</script>`
+
+    expect(extractStructuredRecipeDataFromHTML(html)).toEqual({
+      ingredientSections: [{ items: ['1 lb. baby Yukon Gold potatoes'] }],
+      instructionSections: [{
+        steps: [
+          'Cover potatoes with water and add a pinch of salt. Drain.',
+          'Bake until bottoms are beginning to crisp.',
+        ],
+      }],
+    })
+  })
+
+  it('splits numbered lines and newline-separated ingredients', async () => {
+    const { extractStructuredRecipeDataFromHTML } = await import('./route')
+    const html = `<script type="application/ld+json">{"@type":"Recipe","recipeIngredient":"1 cup flour
+2 eggs","recipeInstructions":[{"@type":"HowToStep","text":"1. Mix.
+2. Rest."},{"@type":"HowToStep","text":"3. Bake until
+golden."}]}</script>`
+
+    expect(extractStructuredRecipeDataFromHTML(html)).toEqual({
+      ingredientSections: [{ items: ['1 cup flour', '2 eggs'] }],
+      instructionSections: [{ steps: ['Mix.', 'Rest.', 'Bake until golden.'] }],
+    })
+  })
+
+  it('still splits a lone HowToStep that holds the whole method', async () => {
+    const { extractStructuredRecipeDataFromHTML } = await import('./route')
+    const recipe = {
+      '@type': 'Recipe',
+      recipeInstructions: [{ '@type': 'HowToStep', text: '1. Boil the potatoes.\n2. Bake them.' }],
+    }
+    const html = `<script type="application/ld+json">${JSON.stringify(recipe)}</script>`
+
+    expect(extractStructuredRecipeDataFromHTML(html)?.instructionSections).toEqual([
+      { steps: ['Boil the potatoes.', 'Bake them.'] },
+    ])
+  })
+
+  it('drops overlong cuisine and meal type labels instead of failing the import', async () => {
+    const { aiComplete } = await import('@/lib/ai')
+    const { extractRecipeWithAI } = await import('./route')
+
+    vi.mocked(aiComplete).mockResolvedValueOnce(JSON.stringify({
+      title: 'Smashed Potatoes',
+      description: 'Crispy garlic potatoes.',
+      servings: 4,
+      prepTime: '10 minutes',
+      cookTime: '25 minutes',
+      totalTime: '55 minutes',
+      cuisine: 'Garlic Cuisine, '.repeat(20),
+      mealType: 'weeknight meals, '.repeat(20),
+      nutrition: { calories: 266, protein: 9, fat: 16, carbs: 19 },
+      ingredientSections: [{ section: null, items: ['1 lb potatoes'] }],
+      instructionSections: [{ section: null, steps: ['Bake.'] }],
+    }))
+
+    const recipe = await extractRecipeWithAI('Recipe content', 'html')
+
+    expect(recipe.title).toBe('Smashed Potatoes')
+    expect(recipe.cuisine).toBeNull()
+    expect(recipe.mealType).toBeNull()
   })
 
   it('validates with trusted structured sections when AI omits sections', async () => {

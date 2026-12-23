@@ -4,6 +4,7 @@ import { useState, useEffect } from 'react'
 import { useRouter } from 'next/navigation'
 import Link from 'next/link'
 import Navigation from '../components/Navigation'
+import { readImportResponse } from '@/lib/importResponse'
 import { useUser } from '@/lib/userContext'
 
 export default function ImportPage() {
@@ -43,7 +44,7 @@ export default function ImportPage() {
         }),
       })
 
-      const data = await res.json()
+      const data = await readImportResponse<{ id: string }>(res)
 
       if (!res.ok || !data.success) {
         setError(data.error || 'Failed to import recipe')
