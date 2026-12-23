@@ -11,6 +11,33 @@ export const RECIPE_IMPORT_JSON_SCHEMA = {
   properties: { ...RECIPE_EXTRACTION_JSON_SCHEMA.properties, description: { type: 'string' } },
 }
 
+/**
+ * For content that may not be a recipe at all. Fields are generated in order,
+ * so the AI has to decide this before it starts writing one.
+ */
+export const RECIPE_FROM_CONTENT_JSON_SCHEMA = {
+  ...RECIPE_IMPORT_JSON_SCHEMA,
+  properties: {
+    containsRecipe: {
+      type: 'boolean',
+      description: 'True only if the content itself lists the ingredients of a dish. False for news, homepages, lists of links, login pages and error pages.',
+    },
+    ...RECIPE_IMPORT_JSON_SCHEMA.properties,
+  },
+  required: ['containsRecipe', ...RECIPE_IMPORT_JSON_SCHEMA.required],
+}
+
+const isRecipeBody = (field: string) => field === 'ingredientSections' || field === 'instructionSections'
+
+/** For pages that already supply the ingredients and method themselves. */
+export const RECIPE_DETAILS_JSON_SCHEMA = {
+  ...RECIPE_IMPORT_JSON_SCHEMA,
+  properties: Object.fromEntries(
+    Object.entries(RECIPE_IMPORT_JSON_SCHEMA.properties).filter(([field]) => !isRecipeBody(field)),
+  ),
+  required: RECIPE_IMPORT_JSON_SCHEMA.required.filter((field) => !isRecipeBody(field)),
+}
+
 export const recipeImportOutputSchema = recipeExtractionOutputSchema.extend({
   description: z.string().trim().min(1).max(20_000),
 })

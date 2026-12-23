@@ -115,6 +115,16 @@ describe('POST /api/import/ai', () => {
     expect(mocks.insert).not.toHaveBeenCalled()
   })
 
+  it('refuses content the AI says is not a recipe, even if it goes on to invent one', async () => {
+    await mockAi({ containsRecipe: false, ...aiRecipe })
+
+    const { status, body } = await importRecipe({ text: 'Actor dies' })
+
+    expect(status).toBe(422)
+    expect(body.code).toBe('NO_RECIPE_FOUND')
+    expect(mocks.insert).not.toHaveBeenCalled()
+  })
+
   it('saves the submitted link, not one suggested by the page', async () => {
     mocks.safeFetchText.mockResolvedValue({ text: '<h1>Potatoes</h1><p>Bake them.</p>' })
     await mockAi({ ...aiRecipe, sourceUrl: 'https://elsewhere.example/' })
@@ -177,6 +187,47 @@ describe('POST /api/import/ai', () => {
     expect(prompt).not.toContain('PT0S')
     expect(mocks.insert.mock.calls[0][0].ingredients[0].items).toEqual(['1 lb beef'])
     expect(mocks.insert.mock.calls[0][0].instructions[0].steps).toEqual(['Brown the beef.', 'Bake.'])
+  })
+
+  it('asks the AI only for details when the page supplies the recipe', async () => {
+    vi.stubEnv('OPENAI_API_KEY', 'test')
+    mocks.safeFetchText.mockResolvedValue({
+      text: `<script type="application/ld+json">{"@type":"Recipe","name":"Eggs","recipeIngredient":["2 eggs"],
+        "recipeInstructions":[{"@type":"HowToStep","text":"Crack."},{"@type":"HowToStep","text":"Fry."}]}</script>`,
+    })
+    const { aiComplete } = await import('@/lib/ai')
+    const details = { ...aiRecipe, ingredientSections: undefined, instructionSections: undefined }
+    vi.mocked(aiComplete).mockImplementation(async (_messages, options) => {
+      const format = options?.response_format
+      const name = format?.type === 'json_schema' ? format.json_schema.name : ''
+      return JSON.stringify(name === 'expected_matches'
+        ? { matches: [{ stepId: 'step-0', ingredientIds: ['0-0'] }] }
+        : details)
+    })
+
+    const { status } = await importRecipe({ url: 'https://example.com/eggs' })
+
+    expect(status).toBe(201)
+    const formats = vi.mocked(aiComplete).mock.calls.map(([, options]) => JSON.stringify(options?.response_format))
+    expect(formats).toHaveLength(2)
+    expect(formats.some((format) => format.includes('ingredientSections'))).toBe(false)
+    expect(mocks.insert.mock.calls[0][0]).toMatchObject({
+      ingredients: [{ section: '', items: ['2 eggs'] }],
+      instructions: [{ section: '', steps: ['Crack.', 'Fry.'] }],
+      expected_matches: { 'step-0': ['0-0'] },
+    })
+  })
+
+  it('keeps a second inline list with the ingredients', async () => {
+    mocks.safeFetchText.mockResolvedValue({
+      text: `<h1>Challah</h1><p>1 cup honey<br>2 cups flour<br>3 eggs<br>4 tbsp oil<br>5 g salt</p>
+        <p>To finish<br>1 large egg<br>Poppy seeds</p><p>1. Mix.</p>`,
+    })
+    const ai = await mockAi(aiRecipe)
+
+    await importRecipe({ url: 'https://example.com/challah' })
+
+    expect(ai.mock.calls[0][0][1].content).toContain('=== To finish ===\n- 1 large egg\n- Poppy seeds\n\n=== Instructions')
   })
 
   it('splits a method published as one very long block', async () => {

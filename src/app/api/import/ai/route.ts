@@ -10,7 +10,6 @@ import { ensureMetadataCompleteness } from '@/lib/metadataCompletion'
 import {
   normalizeIngredientSections,
   normalizeInstructionSections,
-  formatMetadataForNotes,
 } from '@/lib/recipeFormatting'
 import { generateTagsForRecipe } from '@/lib/aiTagging'
 import { decodeHtmlEntities } from '@/lib/htmlEntities'
@@ -34,7 +33,7 @@ import {
   expectedMatchesOutputSchema,
   type RecipeExtractionOutput,
 } from '@/lib/aiSchemas'
-import { RECIPE_IMPORT_JSON_SCHEMA, RECIPE_INTRODUCTION_RULE, recipeImportOutputSchema } from '@/lib/recipeIntroduction'
+import { RECIPE_DETAILS_JSON_SCHEMA, RECIPE_FROM_CONTENT_JSON_SCHEMA, RECIPE_INTRODUCTION_RULE, recipeImportOutputSchema } from '@/lib/recipeIntroduction'
 import OpenAI from 'openai'
 import * as cheerio from 'cheerio'
 
@@ -371,6 +370,36 @@ function splitLongStep(step: string): string[] {
     }
   }
   return parts
+}
+
+function normalizeSections(value: unknown): unknown {
+  if (!Array.isArray(value)) return value
+  return value.map((section) => {
+    if (!isObject(section)) return section
+    return {
+      ...section,
+      section: optionalText(section.section),
+      ...(Array.isArray(section.steps)
+        ? { steps: section.steps.flatMap((step) => typeof step === 'string' ? splitLongStep(step) : [step]) }
+        : {}),
+    }
+  })
+}
+
+/** Whether the page itself supplied both the ingredients and the method. */
+function hasCompleteRecipeData(data: WprmStructuredData | null): data is WprmStructuredData {
+  return Boolean(data?.ingredientSections.length && data.instructionSections.length)
+}
+
+/** The sections exactly as they are saved, which ingredient highlighting refers to by position. */
+async function toSavedSections(recipe: Pick<WprmStructuredData, 'ingredientSections' | 'instructionSections'>) {
+  return {
+    ingredients: await normalizeIngredientSections(recipe.ingredientSections, {
+      enableAiConversions: false,
+      skipConversions: true,
+    }),
+    instructions: normalizeInstructionSections(recipe.instructionSections),
+  }
 }
 
 const USER_FACING_FETCH_ERRORS: Array<[RegExp, string]> = [
@@ -956,7 +985,19 @@ function extractTextFromHTML(html: string): string {
         if (tag !== 'p') break
         const text = cursor.text().replace(/\s+/g, ' ').trim()
         if (!text) break
-        instructions.push(text)
+        // A short second list such as "To finish / 1 egg" is still ingredients
+        const listLines = (cursor.html() || '')
+          .split(/<br\s*\/?>/i)
+          .map((line) => normalizeText(cheerio.load(line).root().text()))
+          .filter(Boolean)
+        const isIngredientList = instructions.length === 0 && listLines.length > 1 &&
+          listLines.every((line) => line.length < 100 && !line.endsWith('.'))
+        if (isIngredientList) {
+          const [first, ...rest] = listLines
+          lines.push(/\d/.test(first) ? first : `=== ${first} ===`, ...rest)
+        } else {
+          instructions.push(text)
+        }
         cursor = cursor.next()
       }
 
@@ -1062,7 +1103,9 @@ function extractTextFromHTML(html: string): string {
   const schemaIngredients = (recipeMetadata as JsonLdRecipe | null)?.recipeIngredient
   const inlineRecipe = listJsonLdIngredients(schemaIngredients).length > 0 ? null : detectInlineRecipe($)
   if (inlineRecipe && inlineRecipe.ingredients.length >= 4) {
-    const ingredientsText = inlineRecipe.ingredients.map((item) => `- ${item}`).join('\n')
+    const ingredientsText = inlineRecipe.ingredients
+      .map((item) => item.startsWith('===') ? item : `- ${item}`)
+      .join('\n')
     const instructionsText =
       inlineRecipe.instructions.length > 0
         ? inlineRecipe.instructions.map((step, idx) => `${idx + 1}. ${step}`).join('\n')
@@ -1314,9 +1357,7 @@ export async function extractRecipeWithAI(
   contentType: 'html' | 'text' | 'image_ocr',
   structuredData: WprmStructuredData | null = null,
 ): Promise<RecipeExtraction> {
-  const hasRecipeData = Boolean(
-    structuredData?.ingredientSections.length && structuredData.instructionSections.length,
-  )
+  const hasRecipeData = hasCompleteRecipeData(structuredData)
   const source = content.slice(0, hasRecipeData ? MAX_SOURCE_CHARS_WITH_RECIPE_DATA : MAX_SOURCE_CHARS)
 
   const systemPrompt = `You are the CookieJar Recipe AI Assistant. Your job is to take a user-submitted recipe (ingredients + instructions + optional metadata) and normalize it into CookieJar's structured format.
@@ -1325,7 +1366,7 @@ ${RECIPE_INTRODUCTION_RULE}
 
 ### RULES:
 
-0. **NEVER invent a recipe.** If the content does not contain a recipe with ingredients (for example a news story, a list of links, a login page or an error page), return empty ingredientSections and instructionSections.
+0. **NEVER invent a recipe.** If the content does not contain a recipe with ingredients (for example a news story, a list of links, a login page or an error page), set containsRecipe to false and return empty ingredientSections and instructionSections.
 
 1. **NEVER change existing instructions.**
    - If instructions are present (even if messy or poorly formatted), ONLY clean, reformat, and restructure them.
@@ -1380,10 +1421,10 @@ Include ALL fields that have values. Omit optional fields if not found. Use null
     "carbs": 35.0
   },
   "ingredientSections": [
-    { "section": "For the dough", "items": ["2 cups flour", "1 cup water"] }
+    { "section": "For the dough", "items": ["<ingredient copied from the content>"] }
   ],
   "instructionSections": [
-    { "section": "Preparation", "steps": ["Step 1", "Step 2"] }
+    { "section": "Preparation", "steps": ["<step copied from the content>"] }
   ],
   "tags": ["tag1", "tag2"]
 }
@@ -1608,6 +1649,11 @@ IMPORTANT:
 Text Content:
 ${source}`
 
+  // Rewriting ingredients and steps we already have is most of the waiting time
+  const detailsOnlyPrompt = `
+
+The ingredients and instructions have already been saved from the page. Return only the other fields, including 3-8 tags.`
+
   const response = await aiComplete(
     [
       {
@@ -1616,7 +1662,7 @@ ${source}`
       },
       {
         role: 'user',
-        content: userPrompt,
+        content: hasRecipeData ? userPrompt + detailsOnlyPrompt : userPrompt,
       },
     ],
     {
@@ -1624,7 +1670,11 @@ ${source}`
       max_tokens: 12_000, // A long recipe cut off mid-JSON cannot be imported
       response_format: {
         type: 'json_schema',
-        json_schema: { name: 'recipe_extraction', strict: true, schema: RECIPE_IMPORT_JSON_SCHEMA },
+        json_schema: {
+          name: 'recipe_extraction',
+          strict: true,
+          schema: hasRecipeData ? RECIPE_DETAILS_JSON_SCHEMA : RECIPE_FROM_CONTENT_JSON_SCHEMA,
+        },
       },
     }
   )
@@ -1657,22 +1707,13 @@ ${source}`
     throw new Error('AI response must be a JSON object')
   }
 
-  const normalizeSections = (value: unknown): unknown => {
-    if (!Array.isArray(value)) return value
-    return value.map((section) => {
-      if (!isObject(section)) return section
-      return {
-        ...section,
-        section: optionalText(section.section),
-        ...(Array.isArray(section.steps)
-          ? { steps: section.steps.flatMap((step) => typeof step === 'string' ? splitLongStep(step) : [step]) }
-          : {}),
-      }
-    })
+  const { containsRecipe, ...recipeFields } = parsed
+  if (containsRecipe === false) {
+    throw new NoRecipeFoundError('No recipe found in the source')
   }
 
   const parsedWithDefaults = {
-    ...parsed,
+    ...recipeFields,
     description: parsed.description ?? null,
     ...sanitizeOptionalFields(parsed),
     ingredientSections: normalizeSections(parsed.ingredientSections),
@@ -1914,6 +1955,20 @@ export async function POST(req: Request) {
       throw new ApiError(413, 'PAYLOAD_TOO_LARGE', 'That is too much text to import. Paste only the recipe.')
     }
 
+    // Work that does not depend on the AI's answer runs alongside it
+    const imageDownload = imageUrl ? safeFetchImage(imageUrl) : null
+    imageDownload?.catch(() => {}) // reported where the image is used
+    const savedSections = hasCompleteRecipeData(structuredRecipeData)
+      ? await toSavedSections({
+          ingredientSections: normalizeSections(structuredRecipeData.ingredientSections) as StructuredListSection[],
+          instructionSections: normalizeSections(structuredRecipeData.instructionSections) as StructuredInstructionSection[],
+        })
+      : null
+    const hasOpenAi = Boolean(process.env.OPENAI_API_KEY)
+    const earlyMatches = savedSections && hasOpenAi
+      ? generateExpectedMatchesAI(savedSections.ingredients, savedSections.instructions)
+      : null
+
     // Extract recipe using AI
     let extractedRecipe: RecipeExtraction
     try {
@@ -1936,12 +1991,9 @@ export async function POST(req: Request) {
     const finalSourceUrl = sourceUrl || extractedRecipe.sourceUrl
 
     // Prepare recipe data for Supabase (store structured sections to keep headers)
-    const ingredients = await normalizeIngredientSections(
-      extractedRecipe.ingredientSections,
-      { enableAiConversions: false, skipConversions: true }
-    )
-    const instructions = normalizeInstructionSections(extractedRecipe.instructionSections)
-    const metadataNotes = formatMetadataForNotes(extractedRecipe)
+    const { ingredients, instructions } = savedSections ?? await toSavedSections(extractedRecipe)
+    const expectedMatches = earlyMatches ??
+      (hasOpenAi ? generateExpectedMatchesAI(ingredients, instructions) : null)
 
     const normalizeTag = (tag: unknown) =>
       typeof tag === 'string' ? tag.toLowerCase().trim().replace(/\s+/g, ' ') : ''
@@ -2000,8 +2052,8 @@ export async function POST(req: Request) {
     }
 
     // AI expectedMatches for highlighting
-    if (process.env.OPENAI_API_KEY) {
-      const aiMatches = await generateExpectedMatchesAI(ingredients, instructions)
+    if (expectedMatches) {
+      const aiMatches = await expectedMatches
       if (aiMatches) {
         recipeData.expected_matches = aiMatches
         console.log(
@@ -2058,7 +2110,7 @@ export async function POST(req: Request) {
     if (imageUrlToUse && data.id) {
       try {
         // Fetch image from URL
-        const imageResponse = await safeFetchImage(imageUrlToUse)
+        const imageResponse = await (imageDownload ?? safeFetchImage(imageUrlToUse))
         {
           const imageBuffer = Buffer.from(imageResponse.bytes)
 
